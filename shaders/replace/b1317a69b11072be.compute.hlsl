@@ -1,26 +1,24 @@
 // b1317a69b11072be, compute: 256-bucket 8-bit MSB radix histogram + exclusive prefix sum + scatter.
 //
-// Console program contract (from the 123-instruction RDNA2 SP3 listing, wave=32, [256, 1, 1]):
-//   - Element indexing (0x1c, 0x58, 0x64, 0xa4): computes `v11 = (group << 8) + tid` where `group =
-//     SV_GroupID.x + ud[2].z` (base group), i.e. `SV_DispatchThreadID.x`. `count = bufCount[ud[1].z]`
-//     (table 0 +0x40). Each thread strides by +256 across `[v11, count)`.
-//   - Intrinsic single-group (`group == 0`) contract in the original console SP3:
-//       * 0x30 / 0x44: clears LDS at byte offset `v11 << 2` (only clears `hist[0..255]` when `group == 0`).
-//       * 0xbc: accumulates histogram strictly into group-local LDS (`ds_add_u32`, zero global atomics).
-//       * 0xdc / 0xe4 / 0x158: reads `LDS[v11 << 2]` and stores wave totals at `LDS[1028 + ((v11 >> 5) << 2)]`.
-//       * 0x170..0x1c0: gates the entire 8-wave prefix scan (starting at 0) on `v11 == 0`, which is
-//         only ever true in `group == 0 && tid == 0` (any `group > 0` skips the prefix scan completely).
-//       * 0x1e4 / 0x1e8 / 0x250 / 0x264: writes bucket base offsets to `LDS[1280 + (v11 << 2)]` and
-//         scatters directly to `bufOut[ds_add_rtn_u32(LDS[1280 + key*4], 1)]` with zero global/group offset.
+// Original shader contract ([256, 1, 1] thread group):
+//   - Element indexing: computes `gid = (group << 8) + tid` where `group = SV_GroupID.x + ud[2].z`
+//     (base group), i.e. `SV_DispatchThreadID.x`. `count = bufCount[ud[1].z]` (table 0 +0x40). Each
+//     thread strides by +256 across `[gid, count)`.
+//   - Intrinsic single-group (`group == 0`) contract:
+//       * Clears group-shared histogram storage at `gid` (covers `hist[0..255]` only when `group == 0`).
+//       * Accumulates the 256-bucket histogram strictly in group-shared memory (zero global atomics).
+//       * Computes wave totals into group-shared memory and gates the 8-wave prefix scan (starting at 0)
+//         on `gid == 0`, which holds only for `group == 0 && tid == 0` (any `group > 0` skips the scan).
+//       * Writes per-bucket base offsets into group-shared memory and scatters directly into `bufOut`
+//         using group-shared atomic increments with zero global/group offset.
 //     Thus `group == 0` is an intrinsic precondition of the original shader itself (`SV_GroupID.x` and
-//     `ud[2].z` appear in the root interface only because the console source used `SV_DispatchThreadID.x`).
-//     This replacement explicitly enforces `if (group != 0u) return;` uniformly before any LDS or
-//     buffer writes so hypothetical multi-group dispatches can never scatter into overlapping `bufOut`.
+//     `ud[2].z` appear in the root interface only because the source used `SV_DispatchThreadID.x`).
+//     This replacement explicitly enforces `if (group != 0u) return;` uniformly before any group-shared
+//     or buffer writes so hypothetical multi-group dispatches can never scatter into overlapping `bufOut`.
 //   - Non-aliasing & synchronization contract: `bufIn` (table 0 +0x00, typed SRV `Buffer<float4>`)
 //     and `bufOut` (table 0 +0x20, typed UAV `RWBuffer<float4>`) are distinct non-aliasing views.
-//     All reads from `bufIn` and `bufCount` are read-only, and every store to `bufOut` occurs
-//     strictly after the final LDS barrier (0x1f4 -> 0x264). Thus the console's 5 `s_barrier`
-//     instructions order thread-group shared memory (TGSM) alone.
+//     All reads from `bufIn` and `bufCount` are read-only, and every store to `bufOut` occurs strictly
+//     after the final group-shared barrier, so thread-group shared memory (TGSM) barriers suffice.
 //
 // Improvements over the translated DXIL:
 //   1. Replaces the translator's 5 conservative device-scoped barriers
@@ -28,7 +26,7 @@
 //      `GroupMemoryBarrierWithGroupSync` barriers (mode=9).
 //   2. Hoists `bufIn` and `bufOut` descriptor-heap handles once outside both histogram and scatter
 //      loops (the translation reloaded table_lists + createHandleFromHeap 3x per element).
-//   3. Replaces the console's wave-32 DPP/permlanex16 scan + serial 7-iteration thread-0 sum with
+//   3. Replaces the original 32-lane intra-wave scan + serial 7-iteration thread-0 sum with
 //      a 100% wave-size-independent 16x16 two-level TGSM exclusive prefix sum (zero `Wave*` ops,
 //      zero `SV_GroupIndex` wave-mapping assumptions) and removes the artificial 4096 loop cap.
 //   4. Uniform early return when `group != 0u` or `count == 0u` (0 barriers, 0 TGSM traffic, and
@@ -120,6 +118,8 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
         uint key = asuint(vf) >> 24u;
         uint pos;
         InterlockedAdd(hist[key], 1u, pos);
+        // Matches the translation's single-component .x load and 4-channel broadcast
+        // write (all four channels set to vf, write mask 15) on the typed RWBuffer<float4>.
         bufOut[min(pos, MAX_ELEMENT)] = float4(vf, vf, vf, vf);
     }
 }

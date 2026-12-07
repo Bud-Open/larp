@@ -9,9 +9,10 @@
 //      - Preserves vendor-safe wave numbering via `InterlockedAdd(wave_ctr, 1u, wave_idx)` so no
 //        assumption is made about `SV_GroupIndex` <-> wave-lane mapping.
 //      - Runtime gate: until hardware validation passes on AMD Wave64 and another wave-size
-//        implementation, `shader_replace.rs` enables this replacement by default only on verified
-//        Wave32 discrete NVIDIA hosts (other hosts fall back to the translator unless opted in
-//        with `LARP_B8F3F797_REPLACE=1`).
+//        implementation, `shader_replace.rs` enables this replacement by default only on discrete
+//        NVIDIA Wave32 hosts (`is_discrete_nvidia && host_uses_wave32`; runtime evidence so far
+//        is Linux/Proton RTX 5090 only). Other hosts fall back to the translator unless opted in
+//        with `LARP_B8F3F797_REPLACE=1`.
 //   2. Removes `uint64_t` reciprocal division (eliminates the optional `Int64ShaderOps` DXIL
 //      capability requirement) in favor of exact 32-bit unsigned division guarded by `width != 0u`.
 //   3. Fuses the console-wave merge (`writer` pass) and 16-wave prefix sum into a single

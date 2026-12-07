@@ -779,13 +779,17 @@ enum B8f3f797ReplacePolicy {
 }
 
 /// Selects whether the `b8f3f7979d6bbc50` compute replacement is applied.
-/// - Runtime validation has only been run on Wave32 discrete NVIDIA GPUs; the default
-///   policy therefore gates this replacement to `(is_discrete_nvidia && host_uses_wave32)`
-///   so AMD Wave64, Intel, and other wave-size implementations fall back to the translator
-///   until hardware runtime checks pass.
-/// - `LARP_B8F3F797_REPLACE`: `1`/`on`/`force`/`true` opts in on any host (for hardware
-///   validation on AMD Wave64 or other wave sizes); `0`/`off`/`skip`/`false` disables it
-///   everywhere for A/B comparison.
+/// - Default policy gates this replacement to discrete NVIDIA Wave32 hosts
+///   (`is_discrete_nvidia && host_uses_wave32`, including native Windows and
+///   Linux/Proton) so AMD Wave64, Intel, and other wave-size implementations
+///   fall back to the translator until hardware runtime checks pass. Note that
+///   runtime validation evidence so far is Linux (Proton / vkd3d-proton) on
+///   RTX 5090 only; native Windows and non-Blackwell NVIDIA GPUs have not yet
+///   been runtime-tested.
+/// - `LARP_B8F3F797_REPLACE`: `1`/`on`/`force`/`true` opts in on any host (for
+///   hardware validation on AMD Wave64 or other wave sizes);
+///   `0`/`off`/`skip`/`false` disables the replacement everywhere and falls back
+///   to the translator (not the previous `main` replacement).
 /// - Temporary gate: remove the host check and env override once hardware validation
 ///   passes on AMD Wave64 and at least one additional wave-size implementation.
 fn b8f3f797_replace_policy(

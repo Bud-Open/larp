@@ -4,9 +4,9 @@
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
-use crate::object::{self, E_NOTIMPL, FENCE, HRESULT, Iid, Object, S_OK, Table, This, guid};
+use crate::object::{self, FENCE, HRESULT, Iid, Object, S_OK, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
 
 pub(crate) const FENCE_IIDS: [Iid; 4] = [
@@ -140,6 +140,9 @@ struct Fence {
     /// Strict leaf lock with respect to Win32 `SetEvent` (which runs unlocked
     /// unless TLS is already tearing down).
     waiters: Mutex<Vec<(u64, usize)>>,
+    /// Signalled whenever [`set`] publishes a new fence value so null-event
+    /// blocking callers of `SetEventOnCompletion` wake without lost signals.
+    changed: Condvar,
 }
 
 fn fence<'a>(this: This) -> &'a Fence {
@@ -161,6 +164,7 @@ pub(crate) extern "system" fn create(
         flags,
         rewind_seq: AtomicU64::new(0),
         waiters: Mutex::new(Vec::new()),
+        changed: Condvar::new(),
     });
     object::hand_out(FENCE, fence, iid, &FENCE_IIDS, out)
 }
@@ -190,9 +194,57 @@ extern "system" fn completed(this: This) -> u64 {
 pub(crate) fn value(this: This) -> u64 {
     fence(this).value.load(Ordering::Acquire)
 }
+impl Fence {
+    /// Blocks until `self.value` reaches at least `value` (`SetEventOnCompletion`
+    /// with a null event handle). Uses the lock-free `rewind_seq` + `value` fast
+    /// path when already reached and quiescent; otherwise invokes `settle` once
+    /// without holding `self.waiters`, then waits on `self.changed` under
+    /// `self.waiters` so signals from [`set`] cannot be lost.
+    fn wait_null_event_with(&self, value: u64, settle: impl FnOnce()) -> HRESULT {
+        let seq0 = self.rewind_seq.load(Ordering::Acquire);
+        if (seq0 & 1) == 0 && self.value.load(Ordering::Acquire) >= value {
+            #[cfg(test)]
+            test_hooks::after_fast_load();
+            if self.rewind_seq.load(Ordering::Acquire) == seq0
+                && self.value.load(Ordering::Acquire) >= value
+            {
+                return S_OK;
+            }
+        }
+        // If a rewind was observed (odd `seq0` or `rewind_seq` changed across
+        // the fast-path check), re-check under `waiters` before calling
+        // `settle` so a rewind that still leaves `value` reached (e.g. `9 -> 3`
+        // while waiting for `2`) returns `S_OK` without needlessly settling.
+        if (seq0 & 1) != 0 || self.rewind_seq.load(Ordering::Acquire) != seq0 {
+            let waiters = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
+            if self.value.load(Ordering::Acquire) >= value {
+                return S_OK;
+            }
+            drop(waiters);
+        }
+        settle();
+        let waiters = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
+        let _waiters = self
+            .changed
+            .wait_while(waiters, |_| self.value.load(Ordering::Acquire) < value)
+            .unwrap_or_else(|e| e.into_inner());
+        S_OK
+    }
+}
+
 extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c_void) -> HRESULT {
     let _zone = larp_tracy::zone!("fence: SetEventOnCompletion");
     let fence = fence(this);
+    if event.is_null() {
+        return fence.wait_null_event_with(value, || {
+            // With submissions sent to the card and not waited for
+            // (`crate::host::late`) the signal may be behind them: settle
+            // them without holding `fence.waiters` before blocking.
+            if crate::host::late() {
+                crate::host::settle_for_fence();
+            }
+        });
+    }
     // Lock-free fast path when no rewind is in progress and `fence.value` has
     // already reached `value`. Read-only pre-screen avoids touching TLS when
     // unreached; non-null events pin this thread's private `ThreadSlot` and
@@ -203,55 +255,20 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
     if (seq0 & 1) == 0 && fence.value.load(Ordering::Acquire) >= value {
         #[cfg(test)]
         test_hooks::after_fast_load();
-        if event.is_null() {
-            if fence.rewind_seq.load(Ordering::Acquire) == seq0
-                && fence.value.load(Ordering::Acquire) >= value
-            {
-                return S_OK;
+        let signaled = with_signal_guard(fence, || {
+            let seq1 = fence.rewind_seq.load(Ordering::SeqCst);
+            if (seq1 & 1) == 0 && fence.value.load(Ordering::Acquire) >= value {
+                #[cfg(test)]
+                test_hooks::before_fast_set_event();
+                set_event(event as usize);
+                true
+            } else {
+                false
             }
-        } else {
-            let signaled = with_signal_guard(fence, || {
-                let seq1 = fence.rewind_seq.load(Ordering::SeqCst);
-                if (seq1 & 1) == 0 && fence.value.load(Ordering::Acquire) >= value {
-                    #[cfg(test)]
-                    test_hooks::before_fast_set_event();
-                    set_event(event as usize);
-                    true
-                } else {
-                    false
-                }
-            });
-            if signaled == Some(true) {
-                return S_OK;
-            }
+        });
+        if signaled == Some(true) {
+            return S_OK;
         }
-    }
-    if event.is_null() {
-        // Re-check under `waiters` before refusing: a concurrent rewind that
-        // still leaves `value` reached (e.g. `9 -> 3` while waiting for `2`)
-        // exits the fast path on `rewind_seq != seq0` and must still return `S_OK`.
-        {
-            let _waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
-            if fence.value.load(Ordering::Acquire) >= value {
-                return S_OK;
-            }
-        }
-        // With submissions sent to the card and not waited for
-        // (`crate::host::late`) the signal may be behind them: they are
-        // settled, which sets it.
-        if crate::host::late() {
-            crate::host::settle_for_fence();
-            let _waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
-            if fence.value.load(Ordering::Acquire) >= value {
-                return S_OK;
-            }
-            tracing::warn!(value, "fence: a blocking wait (no event) is not implemented; refused");
-            return E_NOTIMPL;
-        }
-        // shortcut: a null event means "block until reached"; nothing can
-        // reach it while no GPU work runs, so fail instead of hanging.
-        tracing::warn!(value, "fence: a blocking wait (no event) is not implemented; refused");
-        return E_NOTIMPL;
     }
     let mut waiters = Some(fence.waiters.lock().unwrap_or_else(|e| e.into_inner()));
     if fence.value.load(Ordering::Acquire) >= value {
@@ -333,8 +350,10 @@ pub(crate) fn set(this: This, value: u64) {
         }
         drop(waiters);
     }
-    // Run post-signal hooks strictly after `with_signal_guard` and `waiters`
-    // have both been released so no lock is acquired while pinned.
+    // Wake blocking null-event waiters and run post-signal hooks strictly after
+    // `with_signal_guard` and `waiters` have both been released so no lock is
+    // acquired while pinned.
+    fence.changed.notify_all();
     crate::framewaits::reached(this as usize, value);
     #[cfg(feature = "diagnostics")]
     for &event in inline[..inline_len].iter().chain(overflow.iter()) {
@@ -445,12 +464,29 @@ mod test_hooks {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    use std::time::{Duration, Instant};
 
-    struct OwnedFence(This);
-    // SAFETY: `Fence` is thread-safe (`AtomicU64` + `Mutex`).
-    unsafe impl Send for OwnedFence {}
-    unsafe impl Sync for OwnedFence {}
-    impl Drop for OwnedFence {
+    struct TestFence(This);
+    // SAFETY: `Fence` synchronizes all mutable fields via atomics, `Mutex`, and `Condvar`.
+    unsafe impl Send for TestFence {}
+    unsafe impl Sync for TestFence {}
+
+    impl TestFence {
+        fn new(initial: u64) -> Self {
+            let mut out: This = std::ptr::null();
+            let hr = create(std::ptr::null(), initial, 0, &FENCE_IIDS[0], &mut out);
+            assert_eq!(hr, S_OK);
+            assert!(!out.is_null());
+            Self(out)
+        }
+
+        fn ptr(&self) -> This {
+            self.0
+        }
+    }
+
+    impl Drop for TestFence {
         fn drop(&mut self) {
             release(self.0);
         }
@@ -464,28 +500,157 @@ mod tests {
         }
     }
 
+    fn wait_until_true(flag: &AtomicBool, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while !flag.load(Ordering::Acquire) {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        true
+    }
+
     #[test]
-    fn fast_path_signals_immediately_and_null_event_contract_preserved() {
+    fn null_event_returns_immediately_when_value_already_reached() {
+        let f = TestFence::new(5);
+        assert_eq!(set_event_on_completion(f.ptr(), 5, std::ptr::null_mut()), S_OK);
+        assert_eq!(set_event_on_completion(f.ptr(), 3, std::ptr::null_mut()), S_OK);
+    }
+
+    #[test]
+    fn null_event_blocks_until_set_reaches_target_value() {
+        let f = Arc::new(TestFence::new(0));
+        let done = Arc::new(AtomicBool::new(false));
+        let f_w = Arc::clone(&f);
+        let done_w = Arc::clone(&done);
+
+        let waiter = std::thread::spawn(move || {
+            let hr = set_event_on_completion(f_w.ptr(), 5, std::ptr::null_mut());
+            done_w.store(true, Ordering::Release);
+            hr
+        });
+
+        // Intermediate value below target must not unblock the waiter.
+        set(f.ptr(), 3);
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(!done.load(Ordering::Acquire));
+
+        set(f.ptr(), 5);
+        assert!(wait_until_true(&done, Duration::from_secs(2)));
+        assert_eq!(waiter.join().unwrap(), S_OK);
+    }
+
+    #[test]
+    fn null_event_wakes_multiple_waiters_at_their_respective_thresholds() {
+        let f = Arc::new(TestFence::new(0));
+        let done_3 = Arc::new(AtomicBool::new(false));
+        let done_5_a = Arc::new(AtomicBool::new(false));
+        let done_5_b = Arc::new(AtomicBool::new(false));
+
+        let spawn_waiter = |target: u64, flag: &Arc<AtomicBool>| {
+            let f = Arc::clone(&f);
+            let flag = Arc::clone(flag);
+            std::thread::spawn(move || {
+                let hr = set_event_on_completion(f.ptr(), target, std::ptr::null_mut());
+                flag.store(true, Ordering::Release);
+                hr
+            })
+        };
+
+        let w3 = spawn_waiter(3, &done_3);
+        let w5a = spawn_waiter(5, &done_5_a);
+        let w5b = spawn_waiter(5, &done_5_b);
+
+        set(f.ptr(), 3);
+        assert!(wait_until_true(&done_3, Duration::from_secs(2)));
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(!done_5_a.load(Ordering::Acquire));
+        assert!(!done_5_b.load(Ordering::Acquire));
+
+        set(f.ptr(), 5);
+        assert!(wait_until_true(&done_5_a, Duration::from_secs(2)));
+        assert!(wait_until_true(&done_5_b, Duration::from_secs(2)));
+        assert_eq!(w3.join().unwrap(), S_OK);
+        assert_eq!(w5a.join().unwrap(), S_OK);
+        assert_eq!(w5b.join().unwrap(), S_OK);
+    }
+
+    #[test]
+    fn null_event_does_not_lose_signal_between_initial_check_and_wait() {
+        // Exercises the window between the initial unlocked check and entering
+        // `Condvar::wait` (including confirming `settle` runs without holding
+        // `waiters`, so calling `set` inside or concurrently with `settle`
+        // cannot deadlock or lose the wakeup).
+        let f = Arc::new(TestFence::new(0));
+        let settle_calls = AtomicUsize::new(0);
+        let ptr = f.ptr();
+        let hr = fence(ptr).wait_null_event_with(7, || {
+            settle_calls.fetch_add(1, Ordering::Relaxed);
+            set(ptr, 7);
+        });
+        assert_eq!(hr, S_OK);
+        assert_eq!(settle_calls.load(Ordering::Relaxed), 1);
+
+        // Repeated concurrent check-to-wait stress rounds: signaller races
+        // directly against the waiter entering `wait_null_event_with`.
+        for round in 1..=64u64 {
+            let target = 10 + round;
+            let f_s = Arc::clone(&f);
+            let signaller = std::thread::spawn(move || {
+                set(f_s.ptr(), target);
+            });
+            let hr = fence(f.ptr()).wait_null_event_with(target, || {
+                std::thread::yield_now();
+            });
+            assert_eq!(hr, S_OK);
+            signaller.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn non_null_event_registration_and_signal_behavior_unchanged() {
+        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0, WAIT_TIMEOUT};
+        use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+
+        let f = TestFence::new(1);
+        // SAFETY: creating an unnamed manual-reset Win32 event.
+        let ev_already = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        let ev_later = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        assert!(!ev_already.is_null() && !ev_later.is_null());
+
+        assert_eq!(set_event_on_completion(f.ptr(), 1, ev_already), S_OK);
+        assert_eq!(unsafe { WaitForSingleObject(ev_already, 0) }, WAIT_OBJECT_0);
+
+        assert_eq!(set_event_on_completion(f.ptr(), 4, ev_later), S_OK);
+        assert_eq!(unsafe { WaitForSingleObject(ev_later, 0) }, WAIT_TIMEOUT);
+
+        set(f.ptr(), 4);
+        assert_eq!(unsafe { WaitForSingleObject(ev_later, 1000) }, WAIT_OBJECT_0);
+
+        unsafe {
+            CloseHandle(ev_already);
+            CloseHandle(ev_later);
+        }
+    }
+
+    #[test]
+    fn fast_path_signals_immediately_without_queuing_waiters() {
         use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
         use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
-        let mut out: This = std::ptr::null_mut();
-        assert_eq!(create(std::ptr::null_mut(), 10, 0, &FENCE_IIDS[0], &mut out), S_OK);
+        let f = TestFence::new(10);
         // SAFETY: manual-reset Win32 event.
         let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
         assert!(!event.is_null());
 
-        assert_eq!(set_event_on_completion(out, 10, event), S_OK);
-        let waited = unsafe { WaitForSingleObject(event, 0) };
-        assert_eq!(waited, WAIT_OBJECT_0);
-        // Already-reached null event returns S_OK; unreached null event preserves E_NOTIMPL.
-        assert_eq!(set_event_on_completion(out, 5, std::ptr::null_mut()), S_OK);
-        assert_eq!(set_event_on_completion(out, 99, std::ptr::null_mut()), E_NOTIMPL);
-        assert!(fence(out).waiters.lock().unwrap().is_empty());
-        assert_eq!(fence(out).rewind_seq.load(Ordering::Acquire), 0);
+        assert_eq!(set_event_on_completion(f.ptr(), 10, event), S_OK);
+        assert_eq!(unsafe { WaitForSingleObject(event, 0) }, WAIT_OBJECT_0);
+        assert_eq!(set_event_on_completion(f.ptr(), 5, std::ptr::null_mut()), S_OK);
+        assert!(fence(f.ptr()).waiters.lock().unwrap().is_empty());
+        assert_eq!(fence(f.ptr()).rewind_seq.load(Ordering::Acquire), 0);
 
         unsafe { CloseHandle(event) };
-        release(out);
     }
 
     #[test]
@@ -495,9 +660,7 @@ mod tests {
         use windows_sys::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
 
         const ITERS: u64 = 5_000;
-        let mut out: This = std::ptr::null_mut();
-        assert_eq!(create(std::ptr::null_mut(), 0, 0, &FENCE_IIDS[0], &mut out), S_OK);
-        let f = Arc::new(OwnedFence(out));
+        let f = Arc::new(TestFence::new(0));
         // SAFETY: creating a manual-reset Win32 event.
         let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
         assert!(!event.is_null());
@@ -505,13 +668,13 @@ mod tests {
         let ready = Arc::new(Barrier::new(2));
         let done_step = Arc::new(Barrier::new(2));
 
-        let f_sig = f.clone();
-        let r_sig = ready.clone();
-        let d_sig = done_step.clone();
+        let f_sig = Arc::clone(&f);
+        let r_sig = Arc::clone(&ready);
+        let d_sig = Arc::clone(&done_step);
         let signaler = std::thread::spawn(move || {
             for target in 1..=ITERS {
                 r_sig.wait();
-                set(f_sig.0, target);
+                set(f_sig.ptr(), target);
                 d_sig.wait();
             }
         });
@@ -520,7 +683,7 @@ mod tests {
             // SAFETY: valid event handle.
             unsafe { ResetEvent(event) };
             ready.wait();
-            assert_eq!(set_event_on_completion(f.0, target, event), S_OK);
+            assert_eq!(set_event_on_completion(f.ptr(), target, event), S_OK);
             // SAFETY: valid event handle; must become signaled promptly with zero lost wakeups.
             let waited = unsafe { WaitForSingleObject(event, 5_000) };
             assert_eq!(waited, WAIT_OBJECT_0, "lost fence wakeup at target {target}");
@@ -530,8 +693,8 @@ mod tests {
         signaler.join().unwrap();
         // SAFETY: valid event handle.
         unsafe { CloseHandle(event) };
-        assert!(fence(f.0).waiters.lock().unwrap().is_empty());
-        assert_eq!(fence(f.0).rewind_seq.load(Ordering::Acquire), 0);
+        assert!(fence(f.ptr()).waiters.lock().unwrap().is_empty());
+        assert_eq!(fence(f.ptr()).rewind_seq.load(Ordering::Acquire), 0);
     }
 
     #[test]
@@ -539,25 +702,21 @@ mod tests {
         use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0, WAIT_TIMEOUT};
         use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
-        let mut out: This = std::ptr::null_mut();
-        assert_eq!(create(std::ptr::null_mut(), 0, 0, &FENCE_IIDS[0], &mut out), S_OK);
+        let f = TestFence::new(0);
         // SAFETY: manual-reset Win32 event.
         let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
         assert!(!event.is_null());
 
-        set(out, 9);
-        set(out, 3);
-        assert_eq!(set_event_on_completion(out, 8, event), S_OK);
+        set(f.ptr(), 9);
+        set(f.ptr(), 3);
+        assert_eq!(set_event_on_completion(f.ptr(), 8, event), S_OK);
         // Must remain unsignaled after rewind to 3.
-        let waited = unsafe { WaitForSingleObject(event, 0) };
-        assert_eq!(waited, WAIT_TIMEOUT);
+        assert_eq!(unsafe { WaitForSingleObject(event, 0) }, WAIT_TIMEOUT);
 
-        set(out, 8);
-        let waited = unsafe { WaitForSingleObject(event, 1_000) };
-        assert_eq!(waited, WAIT_OBJECT_0);
-        assert_eq!(fence(out).rewind_seq.load(Ordering::Acquire) & 1, 0);
+        set(f.ptr(), 8);
+        assert_eq!(unsafe { WaitForSingleObject(event, 1_000) }, WAIT_OBJECT_0);
+        assert_eq!(fence(f.ptr()).rewind_seq.load(Ordering::Acquire) & 1, 0);
         unsafe { CloseHandle(event) };
-        release(out);
     }
 
     #[test]
@@ -566,9 +725,7 @@ mod tests {
         use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0, WAIT_TIMEOUT};
         use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
-        let mut out: This = std::ptr::null_mut();
-        assert_eq!(create(std::ptr::null_mut(), 9, 0, &FENCE_IIDS[0], &mut out), S_OK);
-        let f = Arc::new(OwnedFence(out));
+        let f = Arc::new(TestFence::new(9));
         // SAFETY: manual-reset Win32 event.
         let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
         assert!(!event.is_null());
@@ -577,9 +734,9 @@ mod tests {
         let fast_loaded = Arc::new(Barrier::new(2));
         let rewind_finished = Arc::new(Barrier::new(2));
 
-        let f_w = f.clone();
-        let b_loaded = fast_loaded.clone();
-        let b_rewound = rewind_finished.clone();
+        let f_w = Arc::clone(&f);
+        let b_loaded = Arc::clone(&fast_loaded);
+        let b_rewound = Arc::clone(&rewind_finished);
         let waiter = std::thread::spawn(move || {
             let _hook = test_hooks::on_after_fast_load(move || {
                 // Fast path observed stale pre-rewind value `9 >= 8`; pause
@@ -587,37 +744,34 @@ mod tests {
                 b_loaded.wait();
                 b_rewound.wait();
             });
-            assert_eq!(set_event_on_completion(f_w.0, 8, ev.as_ptr()), S_OK);
+            assert_eq!(set_event_on_completion(f_w.ptr(), 8, ev.as_ptr()), S_OK);
         });
 
         fast_loaded.wait();
-        set(f.0, 3);
-        assert_eq!(value(f.0), 3);
+        set(f.ptr(), 3);
+        assert_eq!(value(f.ptr()), 3);
         rewind_finished.wait();
         waiter.join().unwrap();
 
         // Waiter must have re-checked after the rewind, left `event` unsignaled,
         // and registered `(8, event)` under `waiters`.
         assert_eq!(unsafe { WaitForSingleObject(event, 0) }, WAIT_TIMEOUT);
-        assert_eq!(fence(f.0).waiters.lock().unwrap().len(), 1);
+        assert_eq!(fence(f.ptr()).waiters.lock().unwrap().len(), 1);
 
-        set(f.0, 8);
+        set(f.ptr(), 8);
         assert_eq!(unsafe { WaitForSingleObject(event, 1_000) }, WAIT_OBJECT_0);
-        assert!(fence(f.0).waiters.lock().unwrap().is_empty());
-        assert_eq!(fence(f.0).rewind_seq.load(Ordering::Acquire) & 1, 0);
+        assert!(fence(f.ptr()).waiters.lock().unwrap().is_empty());
+        assert_eq!(fence(f.ptr()).rewind_seq.load(Ordering::Acquire) & 1, 0);
         unsafe { CloseHandle(event) };
     }
 
     #[test]
     fn concurrent_rewind_drains_in_flight_fast_path_signal_before_returning() {
         use std::sync::Barrier;
-        use std::sync::atomic::AtomicBool;
         use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0, WAIT_TIMEOUT};
         use windows_sys::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
 
-        let mut out: This = std::ptr::null_mut();
-        assert_eq!(create(std::ptr::null_mut(), 9, 0, &FENCE_IIDS[0], &mut out), S_OK);
-        let f = Arc::new(OwnedFence(out));
+        let f = Arc::new(TestFence::new(9));
         // SAFETY: manual-reset Win32 event.
         let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
         assert!(!event.is_null());
@@ -628,9 +782,9 @@ mod tests {
         let drain_entered = Arc::new(Barrier::new(2));
         let rewind_done = Arc::new(AtomicBool::new(false));
 
-        let f_fast = f.clone();
-        let b_sig = before_signal.clone();
-        let b_rel = release_signal.clone();
+        let f_fast = Arc::clone(&f);
+        let b_sig = Arc::clone(&before_signal);
+        let b_rel = Arc::clone(&release_signal);
         let fast_thread = std::thread::spawn(move || {
             let _hook = test_hooks::on_before_fast_set_event(move || {
                 // Fast path pinned its `ThreadSlot` and re-validated `9 >= 8`;
@@ -638,14 +792,14 @@ mod tests {
                 b_sig.wait();
                 b_rel.wait();
             });
-            assert_eq!(set_event_on_completion(f_fast.0, 8, ev.as_ptr()), S_OK);
+            assert_eq!(set_event_on_completion(f_fast.ptr(), 8, ev.as_ptr()), S_OK);
         });
 
         before_signal.wait();
 
-        let f_rew = f.clone();
-        let b_drain = drain_entered.clone();
-        let done_rew = rewind_done.clone();
+        let f_rew = Arc::clone(&f);
+        let b_drain = Arc::clone(&drain_entered);
+        let done_rew = Arc::clone(&rewind_done);
         let rewinder = std::thread::spawn(move || {
             let notified = AtomicBool::new(false);
             let _hook = test_hooks::on_drain_wait(move || {
@@ -653,7 +807,7 @@ mod tests {
                     b_drain.wait();
                 }
             });
-            set(f_rew.0, 3);
+            set(f_rew.ptr(), 3);
             done_rew.store(true, Ordering::Release);
         });
 
@@ -661,7 +815,7 @@ mod tests {
         // in-flight fast-path signal and has neither lowered `value` nor returned.
         drain_entered.wait();
         assert!(!rewind_done.load(Ordering::Acquire));
-        assert_eq!(value(f.0), 9);
+        assert_eq!(value(f.ptr()), 9);
 
         // Release `fast_thread` to complete `SetEvent` and exit its slot.
         release_signal.wait();
@@ -669,14 +823,14 @@ mod tests {
 
         // Once `set(3)` returns, the pre-rewind `SetEvent` has already completed;
         // resetting `event` immediately after `set(3)` observes no late signal.
-        assert_eq!(value(f.0), 3);
+        assert_eq!(value(f.ptr()), 3);
         assert_eq!(unsafe { WaitForSingleObject(event, 0) }, WAIT_OBJECT_0);
         unsafe { ResetEvent(event) };
 
         fast_thread.join().unwrap();
         assert_eq!(unsafe { WaitForSingleObject(event, 0) }, WAIT_TIMEOUT);
-        assert!(fence(f.0).waiters.lock().unwrap().is_empty());
-        assert_eq!(fence(f.0).rewind_seq.load(Ordering::Acquire) & 1, 0);
+        assert!(fence(f.ptr()).waiters.lock().unwrap().is_empty());
+        assert_eq!(fence(f.ptr()).rewind_seq.load(Ordering::Acquire) & 1, 0);
         unsafe { CloseHandle(event) };
     }
 
@@ -684,71 +838,90 @@ mod tests {
     fn concurrent_rewind_after_fast_path_load_null_event_rechecks_under_lock() {
         use std::sync::Barrier;
 
-        // Case 1: rewind 9 -> 3 while null-event caller waits for 8 => E_NOTIMPL.
+        // Case 1: rewind 9 -> 3 while null-event caller waits for 8 => must not
+        // return stale `S_OK`; must block until `set(8)` reaches target.
         {
-            let mut out: This = std::ptr::null_mut();
-            assert_eq!(create(std::ptr::null_mut(), 9, 0, &FENCE_IIDS[0], &mut out), S_OK);
-            let f = Arc::new(OwnedFence(out));
+            let f = Arc::new(TestFence::new(9));
             let loaded = Arc::new(Barrier::new(2));
             let rewound = Arc::new(Barrier::new(2));
+            let done = Arc::new(AtomicBool::new(false));
 
-            let (f_w, b_l, b_r) = (f.clone(), loaded.clone(), rewound.clone());
+            let (f_w, b_l, b_r, done_w) = (
+                Arc::clone(&f),
+                Arc::clone(&loaded),
+                Arc::clone(&rewound),
+                Arc::clone(&done),
+            );
             let caller = std::thread::spawn(move || {
                 let _hook = test_hooks::on_after_fast_load(move || {
                     b_l.wait();
                     b_r.wait();
                 });
-                set_event_on_completion(f_w.0, 8, std::ptr::null_mut())
+                let hr = set_event_on_completion(f_w.ptr(), 8, std::ptr::null_mut());
+                done_w.store(true, Ordering::Release);
+                hr
             });
 
             loaded.wait();
-            set(f.0, 3);
+            set(f.ptr(), 3);
             rewound.wait();
-            assert_eq!(caller.join().unwrap(), E_NOTIMPL);
-            assert_eq!(fence(f.0).rewind_seq.load(Ordering::Acquire) & 1, 0);
+
+            // Intermediate value below 8 must keep the caller blocked.
+            set(f.ptr(), 7);
+            std::thread::sleep(Duration::from_millis(20));
+            assert!(!done.load(Ordering::Acquire));
+
+            set(f.ptr(), 8);
+            assert!(wait_until_true(&done, Duration::from_secs(2)));
+            assert_eq!(caller.join().unwrap(), S_OK);
+            assert_eq!(fence(f.ptr()).rewind_seq.load(Ordering::Acquire) & 1, 0);
         }
 
-        // Case 2: rewind 9 -> 3 while null-event caller waits for 2 => still S_OK
-        // after lock re-check (never falsely E_NOTIMPL).
+        // Case 2: rewind 9 -> 3 while null-event caller waits for 2 => still
+        // returns `S_OK` after locked re-check without calling `settle`.
         {
-            let mut out: This = std::ptr::null_mut();
-            assert_eq!(create(std::ptr::null_mut(), 9, 0, &FENCE_IIDS[0], &mut out), S_OK);
-            let f = Arc::new(OwnedFence(out));
+            let f = Arc::new(TestFence::new(9));
             let loaded = Arc::new(Barrier::new(2));
             let rewound = Arc::new(Barrier::new(2));
+            let settle_calls = Arc::new(AtomicUsize::new(0));
 
-            let (f_w, b_l, b_r) = (f.clone(), loaded.clone(), rewound.clone());
+            let (f_w, b_l, b_r, sc) = (
+                Arc::clone(&f),
+                Arc::clone(&loaded),
+                Arc::clone(&rewound),
+                Arc::clone(&settle_calls),
+            );
             let caller = std::thread::spawn(move || {
                 let _hook = test_hooks::on_after_fast_load(move || {
                     b_l.wait();
                     b_r.wait();
                 });
-                set_event_on_completion(f_w.0, 2, std::ptr::null_mut())
+                fence(f_w.ptr()).wait_null_event_with(2, || {
+                    sc.fetch_add(1, Ordering::Relaxed);
+                })
             });
 
             loaded.wait();
-            set(f.0, 3);
+            set(f.ptr(), 3);
             rewound.wait();
             assert_eq!(caller.join().unwrap(), S_OK);
-            assert_eq!(fence(f.0).rewind_seq.load(Ordering::Acquire) & 1, 0);
+            assert_eq!(settle_calls.load(Ordering::Relaxed), 0);
+            assert_eq!(fence(f.ptr()).rewind_seq.load(Ordering::Acquire) & 1, 0);
         }
     }
 
     #[test]
     fn concurrent_rewind_drains_in_flight_unlocked_set_wakeup() {
         use std::sync::Barrier;
-        use std::sync::atomic::AtomicBool;
         use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0, WAIT_TIMEOUT};
         use windows_sys::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
 
-        let mut out: This = std::ptr::null_mut();
-        assert_eq!(create(std::ptr::null_mut(), 0, 0, &FENCE_IIDS[0], &mut out), S_OK);
-        let f = Arc::new(OwnedFence(out));
+        let f = Arc::new(TestFence::new(0));
         // SAFETY: manual-reset Win32 event.
         let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
         assert!(!event.is_null());
 
-        assert_eq!(set_event_on_completion(f.0, 8, event), S_OK);
+        assert_eq!(set_event_on_completion(f.ptr(), 8, event), S_OK);
         assert_eq!(unsafe { WaitForSingleObject(event, 0) }, WAIT_TIMEOUT);
 
         let before_signal = Arc::new(Barrier::new(2));
@@ -756,22 +929,22 @@ mod tests {
         let drain_entered = Arc::new(Barrier::new(2));
         let rewind_done = Arc::new(AtomicBool::new(false));
 
-        let f_sig = f.clone();
-        let b_sig = before_signal.clone();
-        let b_rel = release_signal.clone();
+        let f_sig = Arc::clone(&f);
+        let b_sig = Arc::clone(&before_signal);
+        let b_rel = Arc::clone(&release_signal);
         let signaler = std::thread::spawn(move || {
             let _hook = test_hooks::on_before_unlocked_set_signal(move || {
                 b_sig.wait();
                 b_rel.wait();
             });
-            set(f_sig.0, 9);
+            set(f_sig.ptr(), 9);
         });
 
         before_signal.wait();
 
-        let f_rew = f.clone();
-        let b_drain = drain_entered.clone();
-        let done_rew = rewind_done.clone();
+        let f_rew = Arc::clone(&f);
+        let b_drain = Arc::clone(&drain_entered);
+        let done_rew = Arc::clone(&rewind_done);
         let rewinder = std::thread::spawn(move || {
             let notified = AtomicBool::new(false);
             let _hook = test_hooks::on_drain_wait(move || {
@@ -779,24 +952,24 @@ mod tests {
                     b_drain.wait();
                 }
             });
-            set(f_rew.0, 3);
+            set(f_rew.ptr(), 3);
             done_rew.store(true, Ordering::Release);
         });
 
         drain_entered.wait();
         assert!(!rewind_done.load(Ordering::Acquire));
-        assert_eq!(value(f.0), 9);
+        assert_eq!(value(f.ptr()), 9);
 
         release_signal.wait();
         rewinder.join().unwrap();
 
-        assert_eq!(value(f.0), 3);
+        assert_eq!(value(f.ptr()), 3);
         assert_eq!(unsafe { WaitForSingleObject(event, 0) }, WAIT_OBJECT_0);
         unsafe { ResetEvent(event) };
 
         signaler.join().unwrap();
         assert_eq!(unsafe { WaitForSingleObject(event, 0) }, WAIT_TIMEOUT);
-        assert_eq!(fence(f.0).rewind_seq.load(Ordering::Acquire) & 1, 0);
+        assert_eq!(fence(f.ptr()).rewind_seq.load(Ordering::Acquire) & 1, 0);
         unsafe { CloseHandle(event) };
     }
 }

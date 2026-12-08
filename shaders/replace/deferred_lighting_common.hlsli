@@ -610,7 +610,9 @@ PSOut main(float4 sv_pos : SV_Position) {
             sun_sh = sh0 * sh0;
             if (((tflg >> 14u) & 1u) == 1u) {
                 Texture2D<float4> tex_d = open_tex2d_f(t0, 0x0dc0u);
-                float d_tol = asfloat(0x3b343958u) * g_d;
+                // Soft linear bilateral weight across a 4x depth window to eliminate
+                // frame-to-frame foliage shadow crawling under Low GI (suggested by @Blumlaut).
+                float d_tol = max(asfloat(0x3b343958u) * 4.0f * g_d, 1e-6f);
                 float w_sum = 1.0f;
                 static const int2 offs[12] = {
                     int2(-1, -1), int2( 1, -1), int2(-1,  1), int2( 1,  1),
@@ -622,9 +624,10 @@ PSOut main(float4 sv_pos : SV_Position) {
                     int3 c_k = int3((int)px_u + offs[k].x, (int)py_u + offs[k].y, 0);
                     float dk = tex_d.Load(c_k).x;
                     float sk = tex_sh.Load(c_k).x;
-                    if (abs(dk - g_d) < d_tol) {
-                        sun_sh = mad(sk, sk, sun_sh);
-                        w_sum += 1.0f;
+                    float w_k = saturate(1.0f - abs(dk - g_d) / d_tol);
+                    if (w_k > 0.0f) {
+                        sun_sh = mad(sk * sk, w_k, sun_sh);
+                        w_sum += w_k;
                     }
                 }
                 sun_sh = mul_zs(sun_sh, rcp(w_sum));

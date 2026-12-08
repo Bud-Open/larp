@@ -5,9 +5,24 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use crate::object::{self, FENCE, HRESULT, Iid, Object, S_OK, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
+
+/// Bounded fallback for [`drain_active_signals`] if a slot's thread handle
+/// could not be opened or a thread is suspended during process teardown.
+const REWIND_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Cumulative number of D3D12 fence rewinds (`set(new < prev)`) observed across
+/// all fences. Updated only on the cold rewind path (zero hot-path cost).
+static REWIND_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// Returns the cumulative number of fence rewinds (`set(new < prev)`).
+#[allow(dead_code)]
+pub(crate) fn rewind_count() -> u64 {
+    REWIND_COUNT.load(Ordering::Relaxed)
+}
 
 pub(crate) const FENCE_IIDS: [Iid; 4] = [
     guid(
@@ -29,6 +44,50 @@ pub(crate) const FENCE_IIDS: [Iid; 4] = [
 #[repr(align(64))]
 struct ThreadSlot {
     active_fence: AtomicUsize,
+    /// Owned `THREAD_SYNCHRONIZE` handle for the thread owning this slot (`0`
+    /// if `OpenThread` failed). Closed in `Drop` only once every cloned
+    /// `Arc<ThreadSlot>` (including any active `drain_active_signals` scan)
+    /// has finished with it.
+    thread_handle: usize,
+}
+
+impl Drop for ThreadSlot {
+    fn drop(&mut self) {
+        if self.thread_handle != 0 {
+            // SAFETY: owned handle opened with `OpenThread` in `ThreadSlotHandle::new`.
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(self.thread_handle as *mut c_void);
+            }
+        }
+    }
+}
+
+fn open_current_thread_sync_handle() -> usize {
+    // SAFETY: queries the calling thread ID and opens an owned `THREAD_SYNCHRONIZE`
+    // handle to it; returns null on failure.
+    let handle = unsafe {
+        let tid = windows_sys::Win32::System::Threading::GetCurrentThreadId();
+        windows_sys::Win32::System::Threading::OpenThread(
+            windows_sys::Win32::System::Threading::THREAD_SYNCHRONIZE,
+            0,
+            tid,
+        )
+    };
+    if handle.is_null() { 0 } else { handle as usize }
+}
+
+fn slot_thread_exited(slot: &ThreadSlot) -> bool {
+    if slot.thread_handle == 0 {
+        return false;
+    }
+    // SAFETY: `slot.thread_handle` stays open for the lifetime of `Arc<ThreadSlot>`.
+    let rc = unsafe {
+        windows_sys::Win32::System::Threading::WaitForSingleObject(
+            slot.thread_handle as *mut c_void,
+            0,
+        )
+    };
+    rc == windows_sys::Win32::Foundation::WAIT_OBJECT_0
 }
 
 /// Global registry of live thread slots. Strict leaf lock (`waiters -> SIGNAL_SLOTS`).
@@ -40,6 +99,7 @@ impl ThreadSlotHandle {
     fn new() -> Self {
         let slot = Arc::new(ThreadSlot {
             active_fence: AtomicUsize::new(0),
+            thread_handle: open_current_thread_sync_handle(),
         });
         SIGNAL_SLOTS
             .lock()
@@ -98,29 +158,90 @@ impl Drop for RewindClearGuard<'_> {
     }
 }
 
-/// Waits for every thread currently executing an unlocked `SetEvent` section
-/// for `fence` to finish before a rewind lowers `Fence::value`.
+/// Waits for every live thread currently executing an unlocked `SetEvent`
+/// section for `fence` to finish before a rewind lowers `Fence::value`.
+/// Skips and scrubs slots whose thread has already terminated (e.g. via
+/// `TerminateThread` during detach) and falls back after `timeout` so a
+/// rewind can never spin forever.
 #[cold]
 #[inline(never)]
 fn drain_active_signals(fence: &Fence) {
+    drain_active_signals_with_timeout(fence, REWIND_DRAIN_TIMEOUT);
+}
+
+#[cold]
+#[inline(never)]
+fn drain_active_signals_with_timeout(fence: &Fence, timeout: Duration) {
     let fence_addr = std::ptr::from_ref(fence) as usize;
     let slots: Vec<Arc<ThreadSlot>> = {
         let guard = SIGNAL_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
         guard.clone()
     };
+    let mut dead_slots: Vec<Arc<ThreadSlot>> = Vec::new();
     for slot in &slots {
         let mut spins = 0u32;
+        let mut wait_started: Option<Instant> = None;
         while slot.active_fence.load(Ordering::SeqCst) == fence_addr {
             #[cfg(test)]
             test_hooks::on_rewind_drain_wait();
             if spins < 64 {
                 std::hint::spin_loop();
                 spins += 1;
-            } else {
-                std::thread::yield_now();
+                continue;
             }
+            if slot_thread_exited(slot) {
+                let _ = slot.active_fence.compare_exchange(
+                    fence_addr,
+                    0,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+                dead_slots.push(Arc::clone(slot));
+                tracing::warn!(fence_addr, "fence: rewind drain skipped terminated thread slot");
+                break;
+            }
+            let started = *wait_started.get_or_insert_with(Instant::now);
+            if started.elapsed() >= timeout {
+                let _ = slot.active_fence.compare_exchange(
+                    fence_addr,
+                    0,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+                tracing::warn!(
+                    fence_addr,
+                    timeout_ms = timeout.as_millis() as u64,
+                    "fence: rewind drain hit bounded timeout; scrubbed stale slot"
+                );
+                break;
+            }
+            std::thread::yield_now();
         }
     }
+    if !dead_slots.is_empty() {
+        let mut guard = SIGNAL_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|s| !dead_slots.iter().any(|d| Arc::ptr_eq(s, d)));
+    }
+}
+
+/// Scrubs any stale `active_fence == fence_addr` pins left by terminated
+/// threads (and prunes exited thread slots) while holding `SIGNAL_SLOTS`
+/// across `Box<Fence>` deallocation so heap address reuse cannot inherit a
+/// stale pin.
+fn scrub_released_fence_pins(
+    fence_addr: usize,
+) -> std::sync::MutexGuard<'static, Vec<Arc<ThreadSlot>>> {
+    let mut slots = SIGNAL_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+    slots.retain(|slot| {
+        let _ = slot.active_fence.compare_exchange(
+            fence_addr,
+            0,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        !slot_thread_exited(slot)
+    });
+    slots
 }
 
 #[repr(C)]
@@ -189,7 +310,7 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
     )
 }
 extern "system" fn release(this: This) -> u32 {
-    object::release_boxed::<Fence>(this)
+    object::release_boxed_held::<Fence, _>(this, || scrub_released_fence_pins(this as usize))
 }
 
 /// An owned COM reference to a [`Fence`], keeping it alive while a queue holds
@@ -338,6 +459,15 @@ pub(crate) fn set(this: This, value: u64) {
             // Rewind (`new < prev`): bump `rewind_seq` to odd and drain every
             // in-flight unlocked `SetEvent` targeting this fence before
             // lowering `value`.
+            let n = REWIND_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+            if n == 1 || n.is_power_of_two() {
+                tracing::info!(
+                    prev,
+                    value,
+                    total_rewinds = n,
+                    "fence: rewind observed (value < prev)"
+                );
+            }
             fence.rewind_seq.fetch_add(1, Ordering::SeqCst);
             let guard = RewindClearGuard(&fence.rewind_seq);
             drain_active_signals(fence);
@@ -1067,5 +1197,121 @@ mod tests {
         assert_eq!(unsafe { WaitForSingleObject(event, 0) }, WAIT_TIMEOUT);
         assert_eq!(fence(f.ptr()).rewind_seq.load(Ordering::Acquire) & 1, 0);
         unsafe { CloseHandle(event) };
+    }
+
+    #[test]
+    fn drain_skips_terminated_thread_slot_via_thread_synchronize() {
+        // Simulate a thread terminated (e.g. `TerminateThread` during detach)
+        // while its `ThreadSlot` still held a pin to `f` and TLS destructors
+        // never ran: `drain_active_signals` must detect the exited thread via
+        // `THREAD_SYNCHRONIZE`, scrub `active_fence`, prune the slot, and
+        // finish promptly instead of spinning forever.
+        let f = TestFence::new(10);
+        let fence_addr = f.ptr() as usize;
+
+        let handle_val: usize = std::thread::spawn(open_current_thread_sync_handle)
+            .join()
+            .unwrap();
+        assert_ne!(handle_val, 0, "OpenThread(THREAD_SYNCHRONIZE) should succeed");
+
+        let abandoned = Arc::new(ThreadSlot {
+            active_fence: AtomicUsize::new(fence_addr),
+            thread_handle: handle_val,
+        });
+        SIGNAL_SLOTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Arc::clone(&abandoned));
+
+        let start = Instant::now();
+        set(f.ptr(), 3);
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "rewind drain must not spin on an exited thread slot"
+        );
+        assert_eq!(value(f.ptr()), 3);
+        assert_eq!(abandoned.active_fence.load(Ordering::Acquire), 0);
+        let still_registered = SIGNAL_SLOTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|s| Arc::ptr_eq(s, &abandoned));
+        assert!(!still_registered, "terminated thread slot must be pruned");
+    }
+
+    #[test]
+    fn drain_hits_bounded_timeout_when_thread_handle_unavailable() {
+        // Even if `OpenThread` had failed (`thread_handle == 0`), a stale pin
+        // must hit the bounded fallback instead of hanging forever.
+        let f = TestFence::new(10);
+        let fence_addr = f.ptr() as usize;
+
+        let stale = Arc::new(ThreadSlot {
+            active_fence: AtomicUsize::new(fence_addr),
+            thread_handle: 0,
+        });
+        SIGNAL_SLOTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Arc::clone(&stale));
+
+        let start = Instant::now();
+        drain_active_signals_with_timeout(fence(f.ptr()), Duration::from_millis(20));
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "bounded drain fallback must return promptly"
+        );
+        assert_eq!(stale.active_fence.load(Ordering::Acquire), 0);
+
+        SIGNAL_SLOTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|s| !Arc::ptr_eq(s, &stale));
+    }
+
+    #[test]
+    fn release_scrubs_stale_fence_pin_before_free() {
+        // Before `Box<Fence>` is freed, `release()` must scrub any matching
+        // `active_fence == fence_addr` pin so heap address reuse cannot
+        // inherit a stale pin from a terminated thread.
+        let mut out: This = std::ptr::null();
+        let hr = create(std::ptr::null(), 5, 0, &FENCE_IIDS[0], &mut out);
+        assert_eq!(hr, S_OK);
+        let fence_addr = out as usize;
+
+        let stale = Arc::new(ThreadSlot {
+            active_fence: AtomicUsize::new(fence_addr),
+            thread_handle: 0,
+        });
+        SIGNAL_SLOTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Arc::clone(&stale));
+
+        assert_eq!(release(out), 0);
+        assert_eq!(
+            stale.active_fence.load(Ordering::Acquire),
+            0,
+            "fence::release must scrub stale active_fence before freeing Box<Fence>"
+        );
+
+        SIGNAL_SLOTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|s| !Arc::ptr_eq(s, &stale));
+    }
+
+    #[test]
+    fn rewind_counter_tracks_strict_decreases_only() {
+        let f = TestFence::new(5);
+        let before = rewind_count();
+        set(f.ptr(), 5);
+        set(f.ptr(), 9);
+        assert_eq!(rewind_count(), before, "monotonic updates must not bump rewind_count");
+        set(f.ptr(), 4);
+        assert!(
+            rewind_count() > before,
+            "strict rewind (value < prev) must bump rewind_count"
+        );
     }
 }

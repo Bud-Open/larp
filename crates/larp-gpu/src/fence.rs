@@ -161,23 +161,20 @@ impl Drop for RewindClearGuard<'_> {
 /// Waits for every live thread currently executing an unlocked `SetEvent`
 /// section for `fence` to finish before a rewind lowers `Fence::value`.
 /// Skips and scrubs slots whose thread has already terminated (e.g. via
-/// `TerminateThread` during detach) and falls back after `timeout` so a
-/// rewind can never spin forever.
+/// `TerminateThread` during detach). Returns `true` if every slot drained or
+/// belonged to a confirmed-exited thread; returns `false` on `timeout` without
+/// scrubbing live/unknown slots so callers can fail closed and avoid lowering
+/// `Fence::value` while a preempted thread may still call `SetEvent`.
 #[cold]
 #[inline(never)]
-fn drain_active_signals(fence: &Fence) {
-    drain_active_signals_with_timeout(fence, REWIND_DRAIN_TIMEOUT);
-}
-
-#[cold]
-#[inline(never)]
-fn drain_active_signals_with_timeout(fence: &Fence, timeout: Duration) {
+fn drain_active_signals_with_timeout(fence: &Fence, timeout: Duration) -> bool {
     let fence_addr = std::ptr::from_ref(fence) as usize;
     let slots: Vec<Arc<ThreadSlot>> = {
         let guard = SIGNAL_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
         guard.clone()
     };
     let mut dead_slots: Vec<Arc<ThreadSlot>> = Vec::new();
+    let mut drained = true;
     for slot in &slots {
         let mut spins = 0u32;
         let mut wait_started: Option<Instant> = None;
@@ -202,26 +199,25 @@ fn drain_active_signals_with_timeout(fence: &Fence, timeout: Duration) {
             }
             let started = *wait_started.get_or_insert_with(Instant::now);
             if started.elapsed() >= timeout {
-                let _ = slot.active_fence.compare_exchange(
-                    fence_addr,
-                    0,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                );
+                drained = false;
                 tracing::warn!(
                     fence_addr,
                     timeout_ms = timeout.as_millis() as u64,
-                    "fence: rewind drain hit bounded timeout; scrubbed stale slot"
+                    "fence: rewind drain hit bounded timeout; keeping existing fence value (fail-closed)"
                 );
                 break;
             }
             std::thread::yield_now();
+        }
+        if !drained {
+            break;
         }
     }
     if !dead_slots.is_empty() {
         let mut guard = SIGNAL_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
         guard.retain(|s| !dead_slots.iter().any(|d| Arc::ptr_eq(s, d)));
     }
+    drained
 }
 
 /// Scrubs any stale `active_fence == fence_addr` pins left by terminated
@@ -448,6 +444,10 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
 }
 /// Moves the fence to `value` and sets the events that waited for it.
 pub(crate) fn set(this: This, value: u64) {
+    set_with_rewind_timeout(this, value, REWIND_DRAIN_TIMEOUT);
+}
+
+fn set_with_rewind_timeout(this: This, value: u64, rewind_timeout: Duration) {
     let fence = fence(this);
     let mut inline = [0usize; 8];
     let mut inline_len = 0usize;
@@ -458,7 +458,9 @@ pub(crate) fn set(this: This, value: u64) {
         let clear_rewind = if value < prev {
             // Rewind (`new < prev`): bump `rewind_seq` to odd and drain every
             // in-flight unlocked `SetEvent` targeting this fence before
-            // lowering `value`.
+            // lowering `value`. If a live/unknown slot cannot be drained within
+            // `rewind_timeout`, fail closed and keep `prev` so an already
+            // revalidated thread cannot deliver a spurious post-rewind wake.
             let n = REWIND_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
             if n == 1 || n.is_power_of_two() {
                 tracing::info!(
@@ -470,7 +472,11 @@ pub(crate) fn set(this: This, value: u64) {
             }
             fence.rewind_seq.fetch_add(1, Ordering::SeqCst);
             let guard = RewindClearGuard(&fence.rewind_seq);
-            drain_active_signals(fence);
+            if !drain_active_signals_with_timeout(fence, rewind_timeout) {
+                drop(guard);
+                drop(waiters);
+                return;
+            }
             Some(guard)
         } else {
             None
@@ -1240,33 +1246,61 @@ mod tests {
     }
 
     #[test]
-    fn drain_hits_bounded_timeout_when_thread_handle_unavailable() {
-        // Even if `OpenThread` had failed (`thread_handle == 0`), a stale pin
-        // must hit the bounded fallback instead of hanging forever.
+    fn drain_timeout_fails_closed_without_lowering_value_or_scrubbing_live_slot() {
+        // If `OpenThread` had failed (`thread_handle == 0`) or a live thread is
+        // preempted longer than the bounded drain timeout, `drain_active_signals`
+        // must fail closed: return `false`, leave the slot's pin untouched, and
+        // refuse to lower `Fence::value` so no preempted thread can produce a
+        // spurious post-rewind completion.
         let f = TestFence::new(10);
         let fence_addr = f.ptr() as usize;
 
-        let stale = Arc::new(ThreadSlot {
+        let pinned = Arc::new(ThreadSlot {
             active_fence: AtomicUsize::new(fence_addr),
             thread_handle: 0,
         });
         SIGNAL_SLOTS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .push(Arc::clone(&stale));
+            .push(Arc::clone(&pinned));
 
         let start = Instant::now();
-        drain_active_signals_with_timeout(fence(f.ptr()), Duration::from_millis(20));
+        assert!(
+            !drain_active_signals_with_timeout(fence(f.ptr()), Duration::from_millis(20)),
+            "unverified pinned slot must report drain timeout"
+        );
         assert!(
             start.elapsed() < Duration::from_secs(1),
             "bounded drain fallback must return promptly"
         );
-        assert_eq!(stale.active_fence.load(Ordering::Acquire), 0);
+        assert_eq!(
+            pinned.active_fence.load(Ordering::Acquire),
+            fence_addr,
+            "timeout must not scrub a slot whose thread was not confirmed exited"
+        );
+
+        let start_set = Instant::now();
+        set_with_rewind_timeout(f.ptr(), 3, Duration::from_millis(20));
+        assert!(
+            start_set.elapsed() < Duration::from_secs(1),
+            "rewind fail-closed must return promptly"
+        );
+        assert_eq!(
+            value(f.ptr()),
+            10,
+            "rewind must keep previous fence value when drain times out"
+        );
+        assert_eq!(
+            fence(f.ptr()).rewind_seq.load(Ordering::Acquire) & 1,
+            0,
+            "rewind_seq must return to even after fail-closed rewind"
+        );
+        assert_eq!(pinned.active_fence.load(Ordering::Acquire), fence_addr);
 
         SIGNAL_SLOTS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .retain(|s| !Arc::ptr_eq(s, &stale));
+            .retain(|s| !Arc::ptr_eq(s, &pinned));
     }
 
     #[test]

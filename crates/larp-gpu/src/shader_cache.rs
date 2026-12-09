@@ -43,7 +43,9 @@ pub(crate) fn counts() -> (u64, u64) {
 
 /// What identifies this translator: the BLAKE3 of its sources
 /// (`larp_shader::sources`: the rules by hash are not among them, each
-/// program's key takes its own, [`cached`]), of this file (the entries' encoding), of
+/// program's key takes its own, [`cached`]) and of this file (the entries'
+/// encoding), both read without comments, tests or layout
+/// ([`own_sources_digest`]), of
 /// the package version, and of the translation settings it runs with (the loop limit, the view heap's null slot and the
 /// end of the title's slots there, the clean-up passes, and every
 /// `LARP_` switch a translation reads, `larp_shader::SWITCHES`).
@@ -58,10 +60,7 @@ fn build() -> &'static [u8; 32] {
             );
         }
         let mut hash = blake3::Hasher::new();
-        for source in larp_shader::sources().iter().copied().chain([include_str!("shader_cache.rs")]) {
-            hash.update(&(source.len() as u64).to_le_bytes());
-            hash.update(source.as_bytes());
-        }
+        hash.update(&own_sources_digest());
         hash.update(env!("CARGO_PKG_VERSION").as_bytes());
         hash.update(&limit.to_le_bytes());
         // So are the view heap's null slot (it differs by host GPU) and the
@@ -72,8 +71,46 @@ fn build() -> &'static [u8; 32] {
         hash.update(&larp_shader::emit::view_heap_limit().to_le_bytes());
         hash.update(&larp_shader::emit::view_title_limit().to_le_bytes());
         // And whether the host runs waves of 32 (wave64 programs are made
-        // for them then): known once the host is made, as it is now.
-        hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
+        // for them then) plus resolved translator switch defaults: known once
+        // the host is made, as it is now.
+        hash.update(&[
+            u8::from(larp_shader::emit::host_uses_wave32()),
+            u8::from(larp_shader::emit::host_nvidia()),
+            u8::from(larp_shader::emit::host_native16()),
+            u8::from(larp_shader::emit::join_edges()),
+            u8::from(larp_shader::emit::loop_exit()),
+            u8::from(larp_shader::emit::w32_barrier_opt()),
+            u8::from(larp_shader::emit::w32_disjoint_lds()),
+            u8::from(larp_shader::emit::ping_pong_lds_opt()),
+            larp_shader::emit::mesh_ls32() as u8,
+            u8::from(larp_shader::emit::even_half_load()),
+            u8::from(larp_shader::emit::native_int_ops()),
+            u8::from(larp_shader::emit::cbv_coalesce()),
+            u8::from(larp_shader::emit::f16_rtz()),
+            u8::from(larp_shader::emit::fast_norm_opt()),
+            u8::from(larp_shader::emit::float_web_opt()),
+            u8::from(larp_shader::emit::sink_opt()),
+            u8::from(larp_shader::emit::native_fp16()),
+            u8::from(larp_shader::emit::cfg_guard_opt()),
+            u8::from(larp_shader::emit::licm_opt()),
+            larp_shader::emit::licm_cbuf().min(255) as u8,
+            u8::from(larp_shader::emit::cross_block_reuse()),
+            larp_shader::emit::shader_sink(),
+            u8::from(larp_shader::emit::code_table_root()),
+            u8::from(larp_shader::emit::mleg_fold_opt()),
+            u8::from(larp_shader::emit::raw_load_opt()),
+            u8::from(larp_shader::emit::int_bit_opt()),
+            u8::from(larp_shader::emit::mem_dir_opt()),
+            u8::from(larp_shader::emit::v92_lower_opt()),
+            u8::from(larp_shader::emit::f16_rne_opt()),
+            u8::from(larp_shader::emit::uniform_join_opt()),
+            u8::from(larp_shader::emit::shadow_loops_open()),
+            u8::from(larp_shader::emit::v93_opt()),
+            u8::from(larp_shader::emit::v94_load_opt()),
+            u8::from(larp_shader::emit::v94_mleg_deep()),
+            u8::from(larp_shader::emit::typed_heap_atomic()),
+        ]);
+        hash.update(&larp_shader::emit::host_float_bits().to_le_bytes());
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an
         // earlier run of the same executable cached with the switch unset.
@@ -89,6 +126,20 @@ fn build() -> &'static [u8; 32] {
         hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
         *hash.finalize().as_bytes()
     })
+}
+
+/// The part of [`build`] that is source text: the translator's
+/// ([`larp_shader::sources_digest`]) and this file's, which encodes the
+/// entries, each read as `larp_shader::identity::normalized` reads it, so
+/// that a comment or a test edited here or there keeps the translations on
+/// disk and a change to code does not.
+fn own_sources_digest() -> [u8; 32] {
+    let own = larp_shader::identity::normalized(include_str!("shader_cache.rs"));
+    let mut hash = blake3::Hasher::new();
+    hash.update(&larp_shader::sources_digest());
+    hash.update(&(own.len() as u64).to_le_bytes());
+    hash.update(own.as_bytes());
+    *hash.finalize().as_bytes()
 }
 
 /// The translation of a console shader container, from the cache when
@@ -142,7 +193,8 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
     }
     fn version(&self) -> u32 {
         // Version 1 did not distinguish translations made for 32-lane hosts.
-        2
+        // Version 2 did not encode `HostShader::code_table` (#394).
+        3
     }
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
         self.ran.store(true, Ordering::Relaxed);
@@ -315,6 +367,10 @@ fn encode(s: &HostShader) -> Vec<u8> {
         word(&mut out, u32::from(slot));
         word(&mut out, entry);
     }
+    word(&mut out, s.code_table.len() as u32);
+    for &v in &s.code_table {
+        word(&mut out, v);
+    }
     out
 }
 
@@ -400,6 +456,12 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
     for _ in 0..n {
         slot_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
     }
+    let n = r.word()? as usize;
+    let raw = r.take(n.checked_mul(4)?)?;
+    let mut code_table = Vec::with_capacity(n);
+    for w in raw.chunks_exact(4) {
+        code_table.push(u32::from_le_bytes(w.try_into().ok()?));
+    }
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -410,10 +472,70 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         root_srvs,
         root_uavs,
         root_indexed_views,
+        code_table,
         half_views,
         half_accesses,
         lds_meetings,
         constant_reads,
         slot_views,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_shader(code_table: Vec<u32>) -> HostShader {
+        HostShader {
+            stage: HwStage::Ms,
+            dxil: b"DXBC-test-payload".to_vec(),
+            user_data: vec![UserData {
+                index: 0,
+                slot: 2,
+                root: RootType::Table,
+                dword: 1,
+            }],
+            samplers: vec![[1, 2, 3, 4]],
+            static_samplers: vec![StaticSampler {
+                filter: 0x15,
+                address: [1, 2, 3],
+                mip_lod_bias: -0.5,
+                max_anisotropy: 8,
+                comparison: 4,
+                border: 0,
+                min_lod: 0.0,
+                max_lod: 12.0,
+            }],
+            root_cbvs: vec![0],
+            root_srvs: vec![1, larp_shader::emit::SLOT_CODE_TABLE],
+            root_uavs: vec![3],
+            root_indexed_views: vec![RootIndexedView {
+                table_slot: 2,
+                constant_slot: 0,
+                constant_dword: 4,
+                byte_offset: 64,
+                shift: 5,
+            }],
+            code_table,
+            half_views: vec![(2, 8)],
+            half_accesses: 3,
+            lds_meetings: [5, 2],
+            constant_reads: vec![(2, 0, 16, 1)],
+            slot_views: vec![(2, 0)],
+        }
+    }
+
+    #[test]
+    fn code_table_encode_decode_roundtrip() {
+        let with_table = sample_shader(vec![0x3f80_0000, 0xdead_beef, 42]);
+        assert_eq!(decode(&encode(&with_table)), Some(with_table.clone()));
+
+        let empty_table = sample_shader(Vec::new());
+        assert_eq!(decode(&encode(&empty_table)), Some(empty_table));
+
+        // Truncated code_table payload must cleanly return None without OOM.
+        let mut corrupt = encode(&with_table);
+        corrupt.pop();
+        assert_eq!(decode(&corrupt), None);
+    }
 }

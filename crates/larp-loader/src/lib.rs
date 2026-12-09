@@ -37,6 +37,7 @@ mod thunks;
 mod tls;
 #[cfg(feature = "diagnostics")]
 mod tls_watch;
+pub mod trainer_bridge;
 mod windows;
 
 pub use crash::{
@@ -47,7 +48,7 @@ pub use detour::{DetourError, call_site, call_stub, detour, near_data, patch, re
 pub use prepare::{PrepareError, PreparedImage, prepare};
 pub use relocate::{MoveError, Moved, function_ends, move_data};
 pub use replay::{MAX_ADDED, detour_found, replay_bytes, replay_dirty, replay_for, replay_install, replayed};
-pub use hooks::watchdog_heartbeat;
+pub use hooks::{watchdog_heartbeat, watchdog_quit_flag};
 pub use resolve::{ImportResolver, Provenance, Resolution};
 pub use stacks::{dump_stacks, dump_stacks_on_schedule};
 pub use threads::disable_thread_calls;

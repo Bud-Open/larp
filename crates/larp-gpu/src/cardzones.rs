@@ -355,6 +355,54 @@ static PROBES: AtomicU64 = AtomicU64::new(0);
 /// What the measured read-backs took since the last report, per host queue.
 static READ_BACKS: [Mutex<Sum>; 2] = [const { Mutex::new(Sum { stretches: 0, ticks: 0, longest: 0 }) }; 2];
 
+/// How a layer command list is scheduled relative to the submission's title lists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LayerKind {
+    /// Sent immediately to the graphics queue ahead of the submission's lists
+    /// as its own `ExecuteCommandLists` call (`Sending::now` stamped at close
+    /// or at early `flushing_deferred`).
+    AheadSent,
+    /// Deferred graphics pre-list (`LARP_COND_PRELIST_BATCH`) queued ahead of
+    /// run 0: inherits the main submission's `sent` when merged into the main
+    /// `ExecuteCommandLists` call, or is upgraded to `AheadSent` via
+    /// [`flushing_deferred`] if flushed early ahead of a `copy_queue` wait.
+    DeferredPre,
+    /// Recorded inline among the submission's lists (preludes, sync_list,
+    /// copyback, card compare, present copy): placed by [`layers_before`] and
+    /// inherits the main submission's `sent`.
+    Inline,
+}
+
+#[inline]
+fn layer_sort_key(kind: LayerKind, at: Option<usize>) -> (usize, u8) {
+    match kind {
+        LayerKind::AheadSent => (0, 0),
+        LayerKind::DeferredPre => (0, 1),
+        LayerKind::Inline => (at.unwrap_or(0), 2),
+    }
+}
+
+/// Promotes all currently buffered `DeferredPre` layers to `AheadSent` with
+/// `flushed_sent` and moves them to the tail of `layers` so their order matches
+/// GPU execution order after any already-submitted `AheadSent` lists.
+fn promote_deferred_layers(layers: &mut Vec<Layer>, flushed_sent: Sending) -> usize {
+    let mut deferred = Vec::new();
+    let mut kept = Vec::with_capacity(layers.len());
+    for mut layer in layers.drain(..) {
+        if layer.kind == LayerKind::DeferredPre {
+            layer.kind = LayerKind::AheadSent;
+            layer.sent = flushed_sent;
+            deferred.push(layer);
+        } else {
+            kept.push(layer);
+        }
+    }
+    let count = deferred.len();
+    kept.extend(deferred);
+    *layers = kept;
+    count
+}
+
 /// A list of the layer's own ([`layer`]), one recording of it: its one
 /// mark, the host queue that runs it, and where among its submission's
 /// lists it runs.
@@ -363,15 +411,15 @@ pub(crate) struct Layer {
     list: usize,
     zones: OnList,
     queue: usize,
-    /// Sent to the graphics queue at once, ahead of its submission's
-    /// lists; else among them, on the submission's queue.
-    ahead: bool,
-    /// Among them: before the submission's title list of this place in
-    /// the order they run (their number: behind all of them). Set by
+    /// Whether this layer ran as an independent ahead-of-submission send, a
+    /// deferred pre-list queued before run 0, or inline among title lists.
+    kind: LayerKind,
+    /// Among them (`Inline`): before the submission's title list of this place
+    /// in the order they run (their number: behind all of them). Set by
     /// [`layers_before`].
     at: Option<usize>,
-    /// Sent ahead: how it was sent, a submission of its own. Among the
-    /// submission's lists, it is sent as they are.
+    /// Sent ahead (`AheadSent`): how it was sent, a submission of its own.
+    /// `DeferredPre` and `Inline` inherit the main submission's [`Sending`].
     sent: Sending,
 }
 
@@ -386,12 +434,7 @@ thread_local! {
 /// used again by the next [`layer`].
 static SPARE: Mutex<Vec<Layer>> = Mutex::new(Vec::new());
 
-/// At the start of `list`, a list of the layer's own, open and recorded
-/// while a submission is prepared on this thread (or, the present's copy,
-/// right before it): its first timestamp, under `name`. `ahead`: the list
-/// goes to the graphics queue at once, ahead of the submission's lists;
-/// else it runs among them. [`layer_close`] takes its last.
-pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'static str) {
+fn layer_with_kind(list: &ID3D12GraphicsCommandList, kind: LayerKind, name: &'static str) {
     if !on() || !(times() || larp_tracy::connected()) {
         return;
     }
@@ -405,14 +448,33 @@ pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'stati
             };
             let zones = OnList::default();
             zones.marks().stamps = Some(stamps);
-            Layer { list: 0, zones, queue: 0, ahead: false, at: None, sent: Sending::default() }
+            Layer { list: 0, zones, queue: 0, kind: LayerKind::Inline, at: None, sent: Sending::default() }
         }
     };
     layer.zones.reset();
-    (layer.list, layer.queue, layer.ahead, layer.at) = (list.as_raw() as usize, crate::queues::GRAPHICS, ahead, None);
+    (layer.list, layer.queue, layer.kind, layer.at) = (list.as_raw() as usize, crate::queues::GRAPHICS, kind, None);
     layer.sent = Sending::default();
     marked(list, &layer.zones, name.as_ptr() as u64 | 1, None, Cow::Borrowed(name));
     LAYERS.with(|l| l.borrow_mut().push(layer));
+}
+
+/// At the start of `list`, a list of the layer's own, open and recorded
+/// while a submission is prepared on this thread (or, the present's copy,
+/// right before it): its first timestamp, under `name`. `ahead`: the list
+/// goes to the graphics queue at once, ahead of the submission's lists;
+/// else it runs among them. [`layer_close`] takes its last.
+pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'static str) {
+    let kind = if ahead { LayerKind::AheadSent } else { LayerKind::Inline };
+    layer_with_kind(list, kind, name);
+}
+
+/// As [`layer`], for a graphics pre-list deferred into the conditional
+/// pre-list batch (`LARP_COND_PRELIST_BATCH`): ordered before run 0, but
+/// does not stamp `Sending::now` at [`layer_close`]; it inherits the main
+/// submission's `Sending` when merged, or gets one batch `Sending::now` via
+/// [`flushing_deferred`] if emitted early ahead of a `copy_queue` wait.
+pub(crate) fn layer_deferred(list: &ID3D12GraphicsCommandList, name: &'static str) {
+    layer_with_kind(list, LayerKind::DeferredPre, name);
 }
 
 /// Before `list`, a list of the layer's own that [`layer`] began, is
@@ -425,14 +487,37 @@ pub(crate) fn layer_close(list: &ID3D12GraphicsCommandList) {
     LAYERS.with(|layers| {
         if let Some(layer) = layers.borrow_mut().iter_mut().rev().find(|x| x.list == at && x.zones.marks().closed == 0) {
             close_on(list, &layer.zones);
-            // (A send ahead goes to its queue right after its close.)
-            if layer.ahead
+            // (Only an immediate send ahead goes to its queue right after its close.)
+            if layer.kind == LayerKind::AheadSent
                 && times()
                 && let Some(host) = crate::host::host()
             {
                 layer.sent = Sending::now(host, crate::queues::GRAPHICS);
             }
         }
+    });
+}
+
+/// Right before `Host::flush_prelists` submits deferred pre-lists as a
+/// standalone graphics `ExecuteCommandLists` batch: stamps one shared
+/// [`Sending::now`] (without touching the main submission's [`SENT`] slot)
+/// and moves all pending `DeferredPre` layers to the tail of [`LAYERS`] as
+/// `AheadSent` to preserve strictly monotonic GPU timestamps for Tracy.
+pub(crate) fn flushing_deferred(host: &crate::host::Host) {
+    if !on() || !(times() || larp_tracy::connected()) {
+        return;
+    }
+    LAYERS.with(|layers| {
+        let mut layers = layers.borrow_mut();
+        if !layers.iter().any(|l| l.kind == LayerKind::DeferredPre) {
+            return;
+        }
+        let flushed_sent = if times() {
+            Sending::now(host, crate::queues::GRAPHICS)
+        } else {
+            Sending::default()
+        };
+        promote_deferred_layers(&mut layers, flushed_sent);
     });
 }
 
@@ -527,7 +612,7 @@ pub(crate) fn layers_before(run: usize, queue: usize) {
         return;
     }
     LAYERS.with(|layers| {
-        for layer in layers.borrow_mut().iter_mut().filter(|x| !x.ahead && x.at.is_none()) {
+        for layer in layers.borrow_mut().iter_mut().filter(|x| x.kind == LayerKind::Inline && x.at.is_none()) {
             (layer.at, layer.queue) = (Some(run), queue);
         }
     });
@@ -536,15 +621,15 @@ pub(crate) fn layers_before(run: usize, queue: usize) {
 /// At the end of a submission's preparing on host queue `queue`, with
 /// `runs` title lists: the lists of the layer's own it recorded, those not
 /// placed yet behind every title list, in the order the queues run them
-/// (the sends ahead first). For its flight, which lands them
-/// ([`layers_landed`]).
+/// (independent sends ahead first, then merged deferred pre-lists, then inline
+/// layers per title run). For its flight, which lands them ([`layers_landed`]).
 pub(crate) fn layers_sent(runs: usize, queue: usize) -> Vec<Layer> {
     if !on() {
         return Vec::new();
     }
     layers_before(runs, queue);
     let mut layers = LAYERS.with(|l| std::mem::take(&mut *l.borrow_mut()));
-    layers.sort_by_key(|l| (l.at.unwrap_or(0), !l.ahead));
+    layers.sort_by_key(|l| layer_sort_key(l.kind, l.at));
     layers
 }
 
@@ -571,7 +656,8 @@ pub(crate) fn layers_landed(layers: &mut Vec<Layer>, run: usize, sent: Sending) 
     let n = layers.iter().take_while(|l| l.at.unwrap_or(0) <= run).count();
     let done: Vec<Layer> = layers.drain(..n).collect();
     for layer in &done {
-        landed_on(layer.queue, &layer.zones, if layer.ahead { layer.sent } else { sent });
+        let layer_sent = if layer.kind == LayerKind::AheadSent { layer.sent } else { sent };
+        landed_on(layer.queue, &layer.zones, layer_sent);
     }
     SPARE.lock().unwrap_or_else(|e| e.into_inner()).extend(done);
 }
@@ -974,5 +1060,117 @@ pub(crate) fn program(stage: &str, hash: &str) -> Cow<'static, str> {
         Some(name) if times() => Cow::Owned(format!("{name} [{stage} {hash}]")),
         Some(name) => Cow::Owned(name.clone()),
         None => Cow::Owned(format!("{stage} {hash}")),
+    }
+}
+
+#[cfg(test)]
+mod deferred_prelist_tests {
+    use super::*;
+
+    fn mk_layer(id: usize, kind: LayerKind, at: Option<usize>, submission: u64) -> Layer {
+        Layer {
+            list: id,
+            zones: OnList::default(),
+            queue: crate::queues::GRAPHICS,
+            kind,
+            at,
+            sent: Sending { submission, clock: submission * 100, behind: 0 },
+        }
+    }
+
+    #[test]
+    fn deferred_prelists_sort_after_ahead_sent_and_before_run0_inline_inheriting_main_sent() {
+        let mut layers = vec![
+            mk_layer(1, LayerKind::DeferredPre, None, 0), // object_send
+            mk_layer(2, LayerKind::Inline, Some(0), 0),   // list0 prelude
+            mk_layer(3, LayerKind::AheadSent, None, 10),  // inline pieces_send sent mid-prep
+            mk_layer(4, LayerKind::DeferredPre, None, 0), // texture_drain
+            mk_layer(5, LayerKind::DeferredPre, None, 0), // card_before
+            mk_layer(6, LayerKind::Inline, Some(2), 0),   // card.check after 2 runs
+        ];
+        layers.sort_by_key(|l| layer_sort_key(l.kind, l.at));
+        let ids: Vec<usize> = layers.iter().map(|l| l.list).collect();
+        assert_eq!(ids, vec![3, 1, 4, 5, 2, 6]);
+
+        // All layers ahead of run 0 drain before run 0; only `AheadSent` keeps
+        // its own `Sending`, while `DeferredPre` and `Inline` inherit `main_sent`.
+        let main_sent = Sending { submission: 99, clock: 9900, behind: WAIT_OTHER };
+        let run0_count = layers.iter().take_while(|l| l.at.unwrap_or(0) == 0).count();
+        assert_eq!(run0_count, 5);
+        let effective_subs: Vec<u64> = layers[..run0_count]
+            .iter()
+            .map(|l| if l.kind == LayerKind::AheadSent { l.sent.submission } else { main_sent.submission })
+            .collect();
+        assert_eq!(effective_subs, vec![10, 99, 99, 99, 99]);
+    }
+
+    #[test]
+    fn flushing_deferred_promotes_to_tail_preserving_gpu_order_without_touching_main_sent() {
+        SENT.set(Sending::default());
+        WAITS[crate::queues::GRAPHICS].store(0, Ordering::Relaxed);
+
+        let mut layers = vec![
+            mk_layer(1, LayerKind::DeferredPre, None, 0), // object_send deferred at entry
+            mk_layer(2, LayerKind::Inline, Some(0), 0),   // list0 prelude
+            mk_layer(3, LayerKind::AheadSent, None, 10),  // pieces_send sent to GPU first
+        ];
+        // Early flush behind pending copy_wait promotes deferred `object_send` to
+        // `AheadSent` at the tail (GPU runs it AFTER `pieces_send`, BEFORE `texture_drain`).
+        let flushed = Sending { submission: 11, clock: 1100, behind: 0 };
+        assert_eq!(promote_deferred_layers(&mut layers, flushed), 1);
+        // Subsequent immediate `texture_drain` after `batch_prelists = false`:
+        layers.push(mk_layer(4, LayerKind::AheadSent, None, 12));
+
+        // Main submission's `SENT` slot and subsequent `WAIT_COPY` remain completely untouched.
+        assert_eq!(SENT.get().submission, 0);
+        WAITS[crate::queues::GRAPHICS].fetch_or(WAIT_COPY, Ordering::Relaxed);
+        assert_eq!(WAITS[crate::queues::GRAPHICS].load(Ordering::Relaxed), WAIT_COPY);
+        WAITS[crate::queues::GRAPHICS].store(0, Ordering::Relaxed);
+
+        layers.sort_by_key(|l| layer_sort_key(l.kind, l.at));
+        let ordered: Vec<(usize, LayerKind, u64)> = layers
+            .iter()
+            .map(|l| (l.list, l.kind, l.sent.submission))
+            .collect();
+        assert_eq!(
+            ordered,
+            vec![
+                (3, LayerKind::AheadSent, 10),
+                (1, LayerKind::AheadSent, 11),
+                (4, LayerKind::AheadSent, 12),
+                (2, LayerKind::Inline, 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn mixed_settle_flush_followed_by_merged_deferred_prelists_stays_monotonic() {
+        let mut layers = vec![
+            mk_layer(1, LayerKind::DeferredPre, None, 0), // object_send flushed before settle
+        ];
+        assert_eq!(
+            promote_deferred_layers(&mut layers, Sending { submission: 20, clock: 2000, behind: 0 }),
+            1
+        );
+        // Later in the same submission (`copy_wait_pending == false`), `mips_send`
+        // and `card_before` stay deferred and merge into the main ECL batch.
+        layers.push(mk_layer(2, LayerKind::Inline, Some(0), 0));
+        layers.push(mk_layer(3, LayerKind::DeferredPre, None, 0));
+        layers.push(mk_layer(4, LayerKind::DeferredPre, None, 0));
+
+        layers.sort_by_key(|l| layer_sort_key(l.kind, l.at));
+        let ordered: Vec<(usize, LayerKind, u64)> = layers
+            .iter()
+            .map(|l| (l.list, l.kind, l.sent.submission))
+            .collect();
+        assert_eq!(
+            ordered,
+            vec![
+                (1, LayerKind::AheadSent, 20),
+                (3, LayerKind::DeferredPre, 0),
+                (4, LayerKind::DeferredPre, 0),
+                (2, LayerKind::Inline, 0),
+            ]
+        );
     }
 }

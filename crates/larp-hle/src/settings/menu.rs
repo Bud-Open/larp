@@ -84,6 +84,16 @@ pub fn is_open() -> bool {
     state().as_ref().is_some_and(|s| s.menu.open)
 }
 
+/// Closes the F10 settings menu when the F6 trainer opens so both remain mutually exclusive.
+pub fn close_for_trainer() {
+    let mut guard = state();
+    if let Some(s) = guard.as_mut()
+        && s.menu.open
+    {
+        close(s);
+    }
+}
+
 /// The menu's share of a poll of the input: `held`, the actions held now,
 /// and whether anything at all is pressed. True if the title is to get no
 /// input from this poll.
@@ -238,6 +248,16 @@ fn change(s: &mut State, o: usize, to: Pick) {
         was,
         opt.text(to)
     );
+    if def.target == Target::Upscaler
+        && s.live
+        && let Some(taa) = s.opts.iter_mut().find(|opt| opt.def.key == "taa")
+        && taa.wanted.is_none()
+        && taa.running.is_none()
+        && taa.env.is_none()
+    {
+        taa.queued = Some(None);
+        QUEUED.store(true, std::sync::atomic::Ordering::Release);
+    }
 }
 
 /// Words / characters of `text` in lines of at most `width` display columns.

@@ -51,11 +51,22 @@ struct Arena {
     data: *mut u8,
     /// Bytes cut since it was last (re)started.
     used: u64,
-    /// Pieces cut and not yet taken by a submission.
+    /// Pieces cut and not yet taken by a submission or early copy-queue flush.
     waiting: u32,
     /// The highest submission that took a piece of it: it is used again
     /// once that one has finished and nothing waits in it.
     sent_in: u64,
+    /// The highest `copy_fence` value signalled behind an early copy-queue
+    /// flush that read a piece of it (0 if none): must also be completed
+    /// before this arena is reused.
+    copy_sent_in: u64,
+}
+
+/// Whether an arena (other than the current one) has no pinned pieces and all
+/// GPU work (both host submissions and early copy-queue flushes) reading from
+/// it has completed.
+fn arena_reusable(waiting: u32, sent_in: u64, finished: u64, copy_sent_in: u64, copy_done: u64) -> bool {
+    waiting == 0 && sent_in <= finished && (copy_sent_in == 0 || copy_sent_in <= copy_done)
 }
 
 /// A user's arenas.
@@ -94,12 +105,18 @@ impl Staging {
         let piece = len.max(1).next_multiple_of(16);
         if self.current.is_none_or(|i| self.arenas[i].used + piece > ARENA) {
             let finished = crate::host::finished();
+            let mut copy_done: Option<u64> = None;
             let current = self.current;
-            let free = self
-                .arenas
-                .iter()
-                .enumerate()
-                .position(|(i, a)| Some(i) != current && a.waiting == 0 && a.sent_in <= finished);
+            let free = self.arenas.iter().enumerate().position(|(i, a)| {
+                if Some(i) == current || a.waiting != 0 || a.sent_in > finished {
+                    return false;
+                }
+                if a.copy_sent_in == 0 {
+                    return true;
+                }
+                let done = *copy_done.get_or_insert_with(crate::host::copy_completed);
+                arena_reusable(a.waiting, a.sent_in, finished, a.copy_sent_in, done)
+            });
             let Some(i) = free else {
                 return Err(want(false));
             };
@@ -127,7 +144,14 @@ impl Staging {
         if len > ARENA_PIECE_MOST {
             return Err(made);
         }
-        self.arenas.push(Arena { buffer: made.buffer, data: made.data, used: 0, waiting: 0, sent_in: 0 });
+        self.arenas.push(Arena {
+            buffer: made.buffer,
+            data: made.data,
+            used: 0,
+            waiting: 0,
+            sent_in: 0,
+            copy_sent_in: 0,
+        });
         let piece = len.max(1).next_multiple_of(16);
         if self.current.is_none_or(|i| self.arenas[i].used + piece > ARENA) {
             self.current = Some(self.arenas.len() - 1);
@@ -171,6 +195,19 @@ impl Staging {
             a.sent_in = a.sent_in.max(number);
         }
     }
+
+    /// A piece cut from arena `arena` (a [`Piece`]'s) was flushed on the copy
+    /// queue ahead of a host submission, signalled at `copy_fence_val`: the
+    /// arena cannot be reused until `copy_fence` reaches `copy_fence_val` (as
+    /// well as any submission recorded in `sent_in`). Nothing for a buffer of
+    /// its own.
+    pub(crate) fn taken_by_copy(&mut self, arena: Option<usize>, copy_fence_val: u64) {
+        if let Some(i) = arena {
+            let a = &mut self.arenas[i];
+            a.waiting = a.waiting.saturating_sub(1);
+            a.copy_sent_in = a.copy_sent_in.max(copy_fence_val);
+        }
+    }
 }
 
 /// Upload memory a [`Staging::cut`] wants made: an arena, or a buffer of
@@ -204,4 +241,30 @@ pub(crate) struct Made {
     data: *mut u8,
     own: bool,
     len: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::arena_reusable;
+
+    #[test]
+    fn arena_reusable_enforces_waiting_submission_and_copy_fence() {
+        // Still pinned by an in-flight cut/flush -> never reusable.
+        assert!(!arena_reusable(1, 5, 10, 0, 10));
+        assert!(!arena_reusable(1, 5, 10, 7, 10));
+
+        // Legacy submission-only arena (copy_sent_in == 0).
+        assert!(!arena_reusable(0, 6, 5, 0, 0));
+        assert!(arena_reusable(0, 5, 5, 0, 0));
+
+        // Early-flushed arena must wait for copy_fence even if host submission finished.
+        assert!(!arena_reusable(0, 5, 10, 8, 7));
+        assert!(arena_reusable(0, 5, 10, 8, 8));
+        assert!(arena_reusable(0, 5, 10, 8, 9));
+
+        // Mixed arena must satisfy BOTH sent_in <= finished and copy_sent_in <= copy_done.
+        assert!(!arena_reusable(0, 12, 10, 8, 10));
+        assert!(!arena_reusable(0, 10, 10, 12, 10));
+        assert!(arena_reusable(0, 10, 10, 10, 10));
+    }
 }

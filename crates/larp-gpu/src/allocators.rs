@@ -22,7 +22,8 @@
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -37,6 +38,8 @@ struct Pooled {
     allocator: ID3D12CommandAllocator,
     kind: usize,
     state: Mutex<State>,
+    /// When it was made ([`retire`]).
+    born: Instant,
 }
 
 // SAFETY: D3D12 allocators may be used from any thread; every use of this
@@ -101,20 +104,183 @@ fn lock(pooled: &Pooled) -> std::sync::MutexGuard<'_, State> {
     pooled.state.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Allocators reset, with no list recorded from them, by kind.
-static FREE: Mutex<[Vec<Arc<Pooled>>; 2]> = Mutex::new([Vec::new(), Vec::new()]);
+/// Allocators reset, with no list recorded from them, by kind, each with
+/// the time it was kept (in the order kept: the first waited longest).
+static FREE: Mutex<[Vec<(Arc<Pooled>, Instant)>; 2]> = Mutex::new([Vec::new(), Vec::new()]);
 
-/// Resets an allocator no lease and no thread holds and keeps it for reuse.
-/// (Nothing else can reach it: no thread takes it, no list is on it.)
-fn free(pooled: Arc<Pooled>) {
+/// Allocators let go since the start ([`retire`]).
+static RETIRED: AtomicU64 = AtomicU64::new(0);
+
+/// An allocator older than this is let go at its reset instead of kept.
+const MAX_AGE: Duration = Duration::from_secs(120);
+/// An allocator kept reset this long with no thread taking it is let go.
+const IDLE: Duration = Duration::from_secs(30);
+
+/// Whether allocators are let go after [`MAX_AGE`] / [`IDLE`] (upstream #4460):
+/// on by default under Wine only; `LARP_ALLOCATOR_RETIRE=0` keeps them, `=1`
+/// lets them go on native Windows too. Under vkd3d-proton/RADV a reset
+/// allocator keeps its command buffers' memory, so VRAM use outside the
+/// layer's pools grows for the whole session.
+fn retire() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let value = std::env::var("LARP_ALLOCATOR_RETIRE").ok();
+        let on = retire_from(value.as_deref(), crate::host::on_wine);
+        tracing::info!(
+            on,
+            "command allocators: let go at their reset after {} s, and after {} s kept with no thread \
+             taking them (LARP_ALLOCATOR_RETIRE; default on under Wine)",
+            MAX_AGE.as_secs(),
+            IDLE.as_secs()
+        );
+        on
+    })
+}
+
+/// [`retire`] from the variable's value: an on/off word decides, anything
+/// else leaves it to `wine`.
+fn retire_from(value: Option<&str>, wine: impl FnOnce() -> bool) -> bool {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "no") => false,
+        Some("1" | "on" | "true" | "yes") => true,
+        _ => wine(),
+    }
+}
+
+/// How many of `kept` (times, in the order kept) waited `idle` or longer at
+/// `now`: the first that many.
+fn waited_too_long(kept: impl IntoIterator<Item = Instant>, now: Instant, idle: Duration) -> usize {
+    kept.into_iter().take_while(|&at| now.saturating_duration_since(at) >= idle).count()
+}
+
+/// Lets allocators go on a thread of their own (freeing a full one takes a
+/// few milliseconds in vkd3d-proton and RADV).
+fn let_go(gone: Vec<Arc<Pooled>>) {
+    if gone.is_empty() {
+        return;
+    }
+    RETIRED.fetch_add(gone.len() as u64, Relaxed);
+    static TO: OnceLock<Mutex<Option<std::sync::mpsc::Sender<Vec<Arc<Pooled>>>>>> = OnceLock::new();
+    let to = TO.get_or_init(|| {
+        let (send, receive) = std::sync::mpsc::channel::<Vec<Arc<Pooled>>>();
+        let spawned = std::thread::Builder::new().name("larp-allocators-let-go".into()).spawn(move || {
+            for gone in receive {
+                drop(gone);
+            }
+        });
+        Mutex::new(spawned.ok().map(|_| send))
+    });
+    let sent = match &*to.lock().unwrap_or_else(|e| e.into_inner()) {
+        Some(send) => send.send(gone).map_err(|e| e.0),
+        None => Err(gone),
+    };
+    // No thread: they go here.
+    drop(sent);
+}
+
+/// Keeps a reset allocator for reuse, or lets it (and any kept too long) go.
+fn keep(pooled: Arc<Pooled>) {
+    let retire = retire();
+    if retire && pooled.born.elapsed() >= MAX_AGE {
+        let_go(vec![pooled]);
+        return;
+    }
+    let kind = pooled.kind;
+    let now = Instant::now();
+    let gone = {
+        let mut free = FREE.lock().unwrap_or_else(|e| e.into_inner());
+        free[kind].push((pooled, now));
+        if retire {
+            let n = waited_too_long(free[kind].iter().map(|&(_, at)| at), now, IDLE);
+            free[kind].drain(..n).map(|(p, _)| p).collect()
+        } else {
+            Vec::new()
+        }
+    };
+    let_go(gone);
+}
+
+/// Allocators with no lease and no thread holding them, waiting for
+/// `allocator.Reset()` on the background reset thread (or on demand in
+/// [`take`]), by kind.
+static NEEDS_RESET: (Mutex<[Vec<Arc<Pooled>>; 2]>, Condvar) =
+    (Mutex::new([Vec::new(), Vec::new()]), Condvar::new());
+
+fn parse_env_enabled(val: Option<&str>) -> bool {
+    match val {
+        Some(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"),
+        None => true,
+    }
+}
+
+/// Whether `ID3D12CommandAllocator::Reset()` is offloaded to the normal-priority
+/// `larp-alloc-reset` worker (`LARP_ASYNC_ALLOC_RESET`, default on; `0`/`off` disables).
+fn async_reset_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_env_enabled(std::env::var("LARP_ASYNC_ALLOC_RESET").ok().as_deref());
+        tracing::info!(on, "command allocators: async reset worker (LARP_ASYNC_ALLOC_RESET)");
+        on
+    })
+}
+
+fn reset_allocator(pooled: &Pooled) {
     // SAFETY: every list recorded from it since its reset gave its lease
     // back: none is recording, and none the card may still run.
     if let Err(e) = unsafe { pooled.allocator.Reset() } {
         crate::host::fail(format_args!("a command allocator did not reset ({e})"));
     }
     COUNTS[RESET].fetch_add(1, Relaxed);
-    let kind = pooled.kind;
-    FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].push(pooled);
+}
+
+fn reset_worker() {
+    loop {
+        let pooled = {
+            let mut queue = NEEDS_RESET.0.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(p) = queue[DIRECT].pop().or_else(|| queue[COPY].pop()) {
+                    break p;
+                }
+                queue = NEEDS_RESET.1.wait(queue).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        reset_allocator(&pooled);
+        keep(pooled);
+    }
+}
+
+fn ensure_reset_thread() {
+    static THREAD: std::sync::Once = std::sync::Once::new();
+    THREAD.call_once(|| {
+        // Intentionally runs at default THREAD_PRIORITY_NORMAL (never
+        // BELOW_NORMAL) to avoid WDDM priority inversion inside
+        // ID3D12CommandAllocator::Reset.
+        if let Err(e) = std::thread::Builder::new()
+            .name("larp-alloc-reset".into())
+            .spawn(reset_worker)
+        {
+            tracing::warn!(error = %e, "command allocators: no thread to reset allocators");
+        }
+    });
+}
+
+/// Resets an allocator no lease and no thread holds and keeps it for reuse.
+/// (Nothing else can reach it: no thread takes it, no list is on it.)
+fn free(pooled: Arc<Pooled>) {
+    if async_reset_enabled() {
+        ensure_reset_thread();
+        let kind = pooled.kind;
+        let mut queue = NEEDS_RESET.0.lock().unwrap_or_else(|e| e.into_inner());
+        let was_empty = queue[0].is_empty() && queue[1].is_empty();
+        queue[kind].push(pooled);
+        drop(queue);
+        if was_empty {
+            NEEDS_RESET.1.notify_one();
+        }
+        return;
+    }
+    reset_allocator(&pooled);
+    keep(pooled);
 }
 
 /// A thread's allocators for the frame, by kind.
@@ -204,7 +370,17 @@ fn claim(pooled: &Pooled, frame: u64) -> bool {
 /// A reset allocator of `kind`, kept or made, taken by a thread (`taken`)
 /// or by one list alone.
 fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
-    let kept = FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].pop();
+    let from_free = FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].pop().map(|(p, _)| p);
+    let kept = match from_free {
+        Some(p) => Some(p),
+        None => {
+            let pending = NEEDS_RESET.0.lock().unwrap_or_else(|e| e.into_inner())[kind].pop();
+            if let Some(ref p) = pending {
+                reset_allocator(p);
+            }
+            pending
+        }
+    };
     let pooled = match kept {
         Some(p) => p,
         None => {
@@ -215,7 +391,7 @@ fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
             // SAFETY: plain object creation.
             let allocator: ID3D12CommandAllocator = unsafe { host.device.CreateCommandAllocator(KINDS[kind]) }?;
             COUNTS[ALIVE].fetch_add(1, Relaxed);
-            Arc::new(Pooled { allocator, kind, state: Mutex::default() })
+            Arc::new(Pooled { allocator, kind, state: Mutex::default(), born: Instant::now() })
         }
     };
     lock(&pooled).taken = taken;
@@ -290,12 +466,13 @@ pub(crate) fn log(frames: f64) {
     let untouched = "";
     tracing::debug!(
         "command allocators a frame: {:.1} recorded into, {:.1} lists opened on them ({:.1} an allocator), {:.1} reset; \
-         {} alive, {free} of them reset and free; host lists not sent as they held nothing {:.1}{untouched}",
+         {} alive, {free} of them reset and free, {} let go since the start; host lists not sent as they held nothing {:.1}{untouched}",
         used as f64 / frames,
         lists as f64 / frames,
         lists as f64 / used.max(1) as f64,
         reset as f64 / frames,
         COUNTS[ALIVE].load(Relaxed),
+        RETIRED.load(Relaxed),
         skipped as f64 / frames,
     );
 }

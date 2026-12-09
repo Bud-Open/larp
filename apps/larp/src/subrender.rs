@@ -107,23 +107,35 @@ impl Live {
 /// behind the build's five (two for each: `first_use_rec`, `worker_xrec`),
 /// by the record's address. A record's cells are never taken away: the
 /// title clears a record it allocates, and so are they then.
-static TRACK: std::sync::RwLock<Option<std::collections::HashMap<usize, &'static [std::sync::atomic::AtomicU64; 6]>>> = std::sync::RwLock::new(None);
+const TRACK_SHARDS: usize = 64;
+
+#[repr(align(64))]
+struct TrackShard(std::sync::RwLock<Option<std::collections::HashMap<usize, &'static [std::sync::atomic::AtomicU64; 6]>>>);
+
+static TRACK: [TrackShard; TRACK_SHARDS] = [const { TrackShard(std::sync::RwLock::new(None)) }; TRACK_SHARDS];
+
+#[inline]
+fn track_shard(entry: usize) -> &'static TrackShard {
+    &TRACK[(entry >> 6) & (TRACK_SHARDS - 1)]
+}
 
 /// Where record `entry` keeps pointer `kind` (0, 1) of queue slot `slot`
 /// (5 to 7).
 extern "C" fn track_cell(entry: usize, slot: usize, kind: usize) -> *const std::sync::atomic::AtomicU64 {
     let at = ((slot - BUILT) * 2 + kind).min(5);
-    if let Some(cells) = TRACK.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&entry)) {
+    let shard = track_shard(entry);
+    if let Some(cells) = shard.0.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&entry)) {
         return &cells[at];
     }
-    let mut map = TRACK.write().unwrap_or_else(|e| e.into_inner());
+    let mut map = shard.0.write().unwrap_or_else(|e| e.into_inner());
     let cells = *map.get_or_insert_with(Default::default).entry(entry).or_insert_with(|| Box::leak(Box::new([const { std::sync::atomic::AtomicU64::new(0) }; 6])));
     &cells[at]
 }
 
 /// After the title cleared a record it just allocated (`entry`).
 fn track_made(entry: usize, _: usize) {
-    if let Some(cells) = TRACK.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&entry)) {
+    let shard = track_shard(entry);
+    if let Some(cells) = shard.0.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&entry)) {
         for cell in cells.iter() {
             cell.store(0, Ordering::Relaxed);
         }
@@ -135,9 +147,12 @@ fn track_made(entry: usize, _: usize) {
 #[repr(C, align(16))]
 struct View([u8; 32]);
 
+#[repr(align(64))]
+struct ShadowViewShard(std::sync::RwLock<Option<std::collections::HashMap<(usize, usize, usize), usize>>>);
+
 /// An added thread's views of the shadow maps' depth targets, by the row,
 /// the thread and the target.
-static SHADOW_VIEWS: std::sync::RwLock<Option<std::collections::HashMap<(usize, usize, usize), usize>>> = std::sync::RwLock::new(None);
+static SHADOW_VIEWS: [ShadowViewShard; TRACK_SHARDS] = [const { ShadowViewShard(std::sync::RwLock::new(None)) }; TRACK_SHARDS];
 
 /// The view of target `index` of the row at `row` for the thread whose
 /// index byte is `scaled / 16`. The title's five views of a target differ
@@ -147,9 +162,10 @@ static SHADOW_VIEWS: std::sync::RwLock<Option<std::collections::HashMap<(usize, 
 /// again at every use so that it follows the title's making the views anew.
 extern "C" fn shadow_view(row: usize, scaled: usize, index: usize) -> usize {
     let key = (row, scaled >> 4, index);
-    let known = SHADOW_VIEWS.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&key).copied());
+    let shard = &SHADOW_VIEWS[((row >> 6) ^ index) & (TRACK_SHARDS - 1)];
+    let known = shard.0.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&key).copied());
     let view = known.unwrap_or_else(|| {
-        let mut map = SHADOW_VIEWS.write().unwrap_or_else(|e| e.into_inner());
+        let mut map = shard.0.write().unwrap_or_else(|e| e.into_inner());
         *map.get_or_insert_with(Default::default).entry(key).or_insert_with(|| Box::leak(Box::new(View([0; 32]))) as *mut View as usize)
     });
     unsafe {

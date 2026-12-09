@@ -432,7 +432,8 @@ pub(crate) fn save_read_back(
         if buffer.Map(0, None, Some(&mut data)).is_err() {
             return;
         }
-        let len = f.RowPitch as usize * f.Height as usize;
+        // The buffer ends with the last row's texels, not its padding.
+        let len = f.RowPitch as usize * (f.Height as usize).saturating_sub(1) + f.Width as usize * 4;
         let rows = std::slice::from_raw_parts(data.cast::<u8>(), len);
         save(frame, f.Width, f.Height, f.RowPitch as usize, bgra, rows);
         buffer.Unmap(0, None);

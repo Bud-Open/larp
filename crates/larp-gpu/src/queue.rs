@@ -2,7 +2,8 @@
 //! so fence signals complete at once.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, QUEUE, S_OK, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
@@ -28,6 +29,15 @@ pub(crate) struct QueueDesc {
     nodes: u32,
 }
 
+/// What a waiting queue holds back, plus any host GPU queue fence marks
+/// (`[graphics, compute]`) inherited from a cross-queue `Wait(fence, val)` that
+/// resolved directly onto the host GPU timeline before the next submission.
+#[derive(Default)]
+struct HeldQueue {
+    items: VecDeque<Held>,
+    after: [u64; 2],
+}
+
 /// The title reads the list type right after the header.
 #[repr(C)]
 struct Queue {
@@ -36,14 +46,14 @@ struct Queue {
     desc: QueueDesc,
     /// What the queue was given after a wait for a fence that had not been
     /// reached, in order; it runs when the fence gets there.
-    held: std::sync::Mutex<Vec<Held>>,
+    held: std::sync::Mutex<HeldQueue>,
 }
 const _: () = assert!(std::mem::offset_of!(Queue, kind) == 0x10);
 
 /// One thing a waiting queue holds back.
 enum Held {
-    /// The queue waits for the fence (its address) to reach the value.
-    Wait(usize, u64),
+    /// The queue waits for the fence to reach the value.
+    Wait(crate::fence::FenceRef, u64),
     /// A list of the next submission waits for a memory value.
     Value(crate::list::ValueWait),
     /// A submission: the lists' host sides, taken from the title's lists
@@ -53,13 +63,31 @@ enum Held {
     /// it ([`value_met`]; 0: none).
     Run(Vec<crate::list::Detached>, Vec<usize>, [u64; 2]),
     /// A signal of the queue's, due after what it holds before it.
-    Signal(usize, u64),
+    Signal(crate::fence::FenceRef, u64),
 }
 
 /// The queues that hold something (their addresses). A queue is taken off
 /// it and freed with this lock and [`RELEASING`] held ([`release`]): who
 /// reads a queue through it holds one of the two.
 static WAITING: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+/// Fast-path mirror of `!WAITING.is_empty()`, always updated under [`WAITING`]
+/// with `SeqCst` so empty [`release_held`] calls return with a single load
+/// instead of locking [`WAITING`].
+static WAITING_NONEMPTY: AtomicBool = AtomicBool::new(false);
+
+fn waiting_add(q: usize) {
+    let mut waiting = lock(&WAITING);
+    if !waiting.contains(&q) {
+        waiting.push(q);
+    }
+    WAITING_NONEMPTY.store(true, Ordering::SeqCst);
+}
+
+fn waiting_remove(q: usize) {
+    let mut waiting = lock(&WAITING);
+    waiting.retain(|&w| w != q);
+    WAITING_NONEMPTY.store(!waiting.is_empty(), Ordering::SeqCst);
+}
 
 /// One pass of [`release_held`] at a time. A queue's own submissions keep
 /// their order without it: a pass holds the queue's `held` lock from
@@ -75,8 +103,8 @@ static WAITING: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new())
 /// wait), which any caller that could send work needs as well, so a
 /// narrower lock would free no one to send. It also keeps a queue from
 /// being freed while a pass reads it from its copy of [`WAITING`]
-/// ([`release`]).
-static RELEASING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// ([`release`]), and holds the reusable snapshot buffer for [`release_held`].
+static RELEASING: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
 
 /// Who waits to take [`RELEASING`] ([`RELEASE_WAITED`]'s places).
 #[derive(Clone, Copy)]
@@ -102,7 +130,7 @@ pub(crate) enum Releaser {
 static RELEASE_WAITED: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// [`RELEASING`], taken for `by`, its wait counted.
-fn releasing(by: Releaser) -> std::sync::MutexGuard<'static, ()> {
+fn releasing(by: Releaser) -> std::sync::MutexGuard<'static, Vec<usize>> {
     let waiting = std::time::Instant::now();
     let one = lock(&RELEASING);
     RELEASE_WAITED[by as usize].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -124,6 +152,43 @@ static STANDS_AT_VALUE: (std::sync::Mutex<bool>, std::sync::Condvar) =
 /// How often the memory of a value wait a queue stands at is read.
 const VALUE_WATCH: std::time::Duration = std::time::Duration::from_micros(100);
 
+/// Snapshot of unmet `Held::Value` waits currently blocking queues, updated at
+/// the end of [`drain_held`] so [`watch_values`] checks memory directly without
+/// contending on `WAITING` or per-queue `held` locks.
+static WATCHED_WAITS: std::sync::Mutex<Vec<crate::list::ValueWait>> = std::sync::Mutex::new(Vec::new());
+/// Fast-path count of watched waits (`0` skips locking in [`Written::write`]).
+static WATCHED_COUNT: AtomicUsize = AtomicUsize::new(0);
+/// Monotonic counter bumped when [`notify_value_written`] sees a write overlap
+/// a watched wait, preventing a lost wakeup between `watch_values` checks and
+/// `wait_timeout`.
+static WATCHED_POKE: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn ranges_overlap(a_start: usize, a_len: usize, b_start: usize, b_len: usize) -> bool {
+    a_len > 0
+        && b_len > 0
+        && a_start < b_start.saturating_add(b_len)
+        && b_start < a_start.saturating_add(a_len)
+}
+
+/// Wakes [`watch_values`] immediately when a bottom-of-pipe write lands on an
+/// address that a queue is currently waiting on.
+fn notify_value_written(at: usize, bytes: usize) {
+    if WATCHED_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let hit = WATCHED_WAITS.try_lock().is_ok_and(|waits| {
+        waits.iter().any(|w| {
+            let (addr, len) = w.place();
+            ranges_overlap(at, bytes, addr, len)
+        })
+    });
+    if hit {
+        WATCHED_POKE.fetch_add(1, Ordering::Release);
+        STANDS_AT_VALUE.1.notify_one();
+    }
+}
+
 /// The thread that reads the memory value a queue stands at, while one
 /// does, and has the queues looked at once it is met.
 ///
@@ -141,6 +206,8 @@ const VALUE_WATCH: std::time::Duration = std::time::Duration::from_micros(100);
 /// 60).
 fn watch_values() {
     crate::host::frame_thread();
+    let mut snapshot: Vec<crate::list::ValueWait> = Vec::new();
+    let mut seen_poke = WATCHED_POKE.load(Ordering::Acquire);
     loop {
         {
             let mut stands = lock(&STANDS_AT_VALUE.0);
@@ -148,16 +215,19 @@ fn watch_values() {
                 let _noted = crate::stall::doing(crate::stall::Doing::Idle, 0);
                 stands = STANDS_AT_VALUE.1.wait(stands).unwrap_or_else(|e| e.into_inner());
             }
+            // Wait up to `VALUE_WATCH` (100 us) or wake immediately when
+            // `Written::write` lands on a watched address. Skip sleeping if a
+            // poke already arrived since our last check.
+            if WATCHED_POKE.load(Ordering::Acquire) == seen_poke {
+                let _ = STANDS_AT_VALUE.1.wait_timeout(stands, VALUE_WATCH);
+            }
         }
-        std::thread::sleep(VALUE_WATCH);
-        // Without a wait for a lock a looker holds: it looks itself.
-        let met = WAITING.try_lock().is_ok_and(|waiting| {
-            waiting.iter().any(|&q| {
-                // SAFETY: a live queue: one is freed and taken off the list with the list locked ([`release`]).
-                let held = unsafe { &(*(q as *const Queue)).held };
-                held.try_lock().is_ok_and(|held| matches!(held.first(), Some(Held::Value(wait)) if wait.met()))
-            })
-        });
+        seen_poke = WATCHED_POKE.load(Ordering::Acquire);
+        // Check our lock-free snapshot of active waits without touching
+        // `WAITING` or per-queue `held` locks.
+        snapshot.clear();
+        snapshot.extend_from_slice(&lock(&WATCHED_WAITS));
+        let met = snapshot.iter().any(|wait| wait.met());
         if met {
             static SEEN: AtomicU64 = AtomicU64::new(0);
             let seen = SEEN.fetch_add(1, Ordering::Relaxed) + 1;
@@ -173,8 +243,14 @@ fn watch_values() {
 }
 
 /// Says whether a queue stands at an unmet wait for a memory value
-/// ([`STANDS_AT_VALUE`]), and starts the thread that watches for it.
-fn stands_at_value(stands: bool) {
+/// ([`STANDS_AT_VALUE`]), updates [`WATCHED_WAITS`], and starts the watcher.
+fn stands_at_value(waits: Vec<crate::list::ValueWait>) {
+    let stands = !waits.is_empty();
+    let len = waits.len();
+    // Publish the slice before exposing the non-zero count (`Release` pairs
+    // with `Acquire` in `notify_value_written`).
+    *lock(&WATCHED_WAITS) = waits;
+    WATCHED_COUNT.store(len, Ordering::Release);
     let mut now = lock(&STANDS_AT_VALUE.0);
     if *now == stands {
         return;
@@ -229,13 +305,22 @@ fn submit_cut(this: This, lists: &[This]) {
     let Some(host) = crate::host::host() else {
         return;
     };
-    let first = if lock(&queue(this).held).is_empty() {
-        lists
-            .iter()
-            .position(|&l| crate::list::cut_list(l))
-            .unwrap_or(lists.len())
-    } else {
-        0
+    let (first, inherited_after) = {
+        let mut held = lock(&queue(this).held);
+        if held.items.is_empty() {
+            let f = lists
+                .iter()
+                .position(|&l| crate::list::cut_list(l))
+                .unwrap_or(lists.len());
+            let after = if f > 0 && crate::host::late() {
+                std::mem::take(&mut held.after)
+            } else {
+                [0; 2]
+            };
+            (f, after)
+        } else {
+            (0, [0; 2])
+        }
     };
     #[cfg(feature = "diagnostics")]
     crate::capture::op(this as usize, || {
@@ -256,8 +341,35 @@ fn submit_cut(this: This, lists: &[This]) {
         // Sent to the card and not waited for: their host sides are taken
         // from the title's lists (which it may reset before they have run)
         // and come back, with their tables' slots, when they are settled.
-        let (taken, order) = crate::list::detach(&lists[..first]);
-        host.execute_late(taken, order, crate::queues::for_kind(queue(this).kind), [0; 2]);
+        if crate::host::sendprep::enabled() {
+            // Large submissions are split into closed groups (`sendprep`) so
+            // the GPU starts executing earlier groups while later groups prepare.
+            let unused_after = crate::host::sendprep::execute(
+                host,
+                &lists[..first],
+                crate::queues::for_kind(queue(this).kind),
+                inherited_after,
+            );
+            if unused_after != [0; 2] {
+                let mut held = lock(&queue(this).held);
+                for (b, a) in held.after.iter_mut().zip(unused_after) {
+                    *b = (*b).max(a);
+                }
+            }
+        } else {
+            let (taken, order) = crate::list::detach(&lists[..first]);
+            if order.is_empty() {
+                if inherited_after != [0; 2] {
+                    let mut held = lock(&queue(this).held);
+                    for (b, a) in held.after.iter_mut().zip(inherited_after) {
+                        *b = (*b).max(a);
+                    }
+                }
+                crate::list::recycle(taken, &order);
+            } else {
+                host.execute_late(taken, order, crate::queues::for_kind(queue(this).kind), inherited_after);
+            }
+        }
     } else if first > 0 {
         let now: Vec<_> = lists[..first]
             .iter()
@@ -291,14 +403,11 @@ fn submit_cut(this: This, lists: &[This]) {
         {
             let mut held = lock(&queue(this).held);
             for (waits, taken, order) in parts {
-                held.extend(waits.into_iter().map(Held::Value));
-                held.push(Held::Run(taken, order, [0; 2]));
+                held.items.extend(waits.into_iter().map(Held::Value));
+                held.items.push_back(Held::Run(taken, order, [0; 2]));
             }
         }
-        let mut waiting = lock(&WAITING);
-        if !waiting.contains(&(this as usize)) {
-            waiting.push(this as usize);
-        }
+        waiting_add(this as usize);
     }
     // What ran may be what another queue waits for, and what was just
     // given to the queue may be free to run already.
@@ -312,62 +421,84 @@ fn hold(this: This, what: impl FnOnce() -> Held) -> bool {
         return false;
     }
     let mut held = lock(&queue(this).held);
-    if held.is_empty() {
+    if held.items.is_empty() {
         return false;
     }
-    held.push(what());
+    held.items.push_back(what());
     true
 }
 
-/// Runs what waiting queues hold as far as their fences have been reached
-/// (`all`: all of it), each queue's in the order it was given. Called
-/// where a fence may have moved: after a signal and after a submission (a
-/// list's bottom-of-pipe write may be into a fence), never from inside
-/// one. `by` says who calls, for the count of waits to take
-/// [`RELEASING`].
-pub(crate) fn release_held(all: bool, by: Releaser) {
-    if lock(&WAITING).is_empty() {
-        return;
-    }
-    let _zones = crate::submitzones::enter(crate::submitzones::Place::Release);
-    let _one = releasing(by);
-    // Whether a queue is left standing at a memory value: the last pass
-    // over the queues says (it moves nothing).
-    let mut at_value;
+/// Drains waiting queues under `RELEASING` (using its reusable `queues`
+/// snapshot buffer) until nothing more can advance, publishing unmet
+/// `Held::Value` waits to [`WATCHED_WAITS`] / [`STANDS_AT_VALUE`]. Returns
+/// whether any queue remains standing at an unmet memory-value wait.
+fn drain_held(queues: &mut Vec<usize>, all: bool) -> bool {
+    // Unmet memory-value waits left at the front of waiting queues on the final
+    // pass (when nothing more moved).
+    let mut watched_waits: Vec<crate::list::ValueWait> = Vec::new();
     loop {
-        at_value = false;
-        let queues = lock(&WAITING).clone();
+        watched_waits.clear();
+        {
+            let waiting = lock(&WAITING);
+            queues.clear();
+            queues.extend_from_slice(&waiting);
+        }
         let mut moved = false;
-        for q in queues {
+        for &q in queues.iter() {
             // SAFETY: a live queue: one is freed and taken off the list
             // only with `RELEASING` held, which this pass holds
             // ([`release`]).
             let held = unsafe { &(*(q as *const Queue)).held };
             let mut held = lock(held);
             loop {
-                let met = match held.first() {
+                let met = match held.items.front() {
                     None => break,
-                    Some(&Held::Wait(fence, value))
-                        if !all && crate::fence::value(fence as This) < value =>
-                    {
-                        break;
+                    Some(Held::Wait(fence, value)) => {
+                        let value = *value;
+                        if crate::fence::value(fence.as_this()) >= value {
+                            Some([0; 2])
+                        } else if crate::host::late() {
+                            match crate::fence::pending_signal_after(fence.as_this(), value) {
+                                Some(after) => Some(after),
+                                None if !all => break,
+                                None => None,
+                            }
+                        } else if !all {
+                            break;
+                        } else {
+                            None
+                        }
                     }
                     Some(Held::Value(wait)) => match value_met(wait) {
                         None if !all => {
-                            at_value = true;
+                            watched_waits.push(*wait);
                             break;
                         }
                         met => met,
                     },
                     Some(_) => None,
                 };
-                match held.remove(0) {
-                    Held::Wait(..) => {}
+                let Some(next) = held.items.pop_front() else {
+                    break;
+                };
+                match next {
+                    Held::Wait(..) => {
+                        // Propagate host GPU fence ordering onto the queue's
+                        // next submission (either already queued or arriving later).
+                        if let Some(after) = met
+                            && after != [0; 2]
+                        {
+                            for (b, a) in held.after.iter_mut().zip(after) {
+                                *b = (*b).max(a);
+                            }
+                        }
+                    }
                     Held::Value(wait) => {
                         // The part behind the wait goes behind the write
                         // that meets it, on whichever host queue.
                         if let Some(after) = met
-                            && let Some(Held::Run(_, _, behind)) = held.iter_mut().find(|h| matches!(h, Held::Run(..)))
+                            && let Some(Held::Run(_, _, behind)) =
+                                held.items.iter_mut().find(|h| matches!(h, Held::Run(..)))
                         {
                             for (b, a) in behind.iter_mut().zip(after) {
                                 *b = (*b).max(a);
@@ -386,7 +517,7 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
                             }
                         }
                     }
-                    Held::Run(lists, order, after) => {
+                    Held::Run(lists, order, mut after) => {
                         // Diagnostics: the fed heap's check names the
                         // lists a released part (`crate::heapfeed::Released`).
                         #[cfg(feature = "diagnostics")]
@@ -404,10 +535,10 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
                         // each range shaders write compared once).
                         #[cfg(feature = "diagnostics")]
                         {
-                            let waits = held.iter().take_while(|h| matches!(h, Held::Value(_))).count();
+                            let waits = held.items.iter().take_while(|h| matches!(h, Held::Value(_))).count();
                             if waits > 0
-                                && matches!(held.get(waits), Some(Held::Run(..)))
-                                && held[..waits].iter().all(|h| matches!(h, Held::Value(w) if w.met()))
+                                && matches!(held.items.get(waits), Some(Held::Run(..)))
+                                && held.items.iter().take(waits).all(|h| matches!(h, Held::Value(w) if w.met()))
                             {
                                 crate::copystat::add(crate::copystat::C::PartsTogether, 1);
                             }
@@ -415,11 +546,25 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
                         if crate::host::late()
                             && let Some(host) = crate::host::host()
                         {
-                            // Not waited for: the host keeps the lists
-                            // until they are settled.
-                            // SAFETY: a live queue, as above.
-                            let kind = unsafe { (*(q as *const Queue)).kind };
-                            host.execute_late(lists, order, crate::queues::for_kind(kind), after);
+                            if order.is_empty() {
+                                // Preserve any GPU-timeline barrier if a dummy 0-list
+                                // run skips `execute_late`.
+                                for (b, a) in held.after.iter_mut().zip(after) {
+                                    *b = (*b).max(a);
+                                }
+                                crate::list::recycle(lists, &order);
+                            } else {
+                                // Inherit any GPU-timeline fence barrier from an earlier
+                                // `Held::Wait` that resolved onto the host GPU timeline.
+                                for (b, a) in after.iter_mut().zip(std::mem::take(&mut held.after)) {
+                                    *b = (*b).max(a);
+                                }
+                                // Not waited for: the host keeps the lists
+                                // until they are settled.
+                                // SAFETY: a live queue, as above.
+                                let kind = unsafe { (*(q as *const Queue)).kind };
+                                host.execute_late(lists, order, crate::queues::for_kind(kind), after);
+                            }
                         } else {
                             let _ = after;
                             let ran = {
@@ -452,22 +597,87 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
                     // Behind what was sent to the card and not waited
                     // for, if anything was.
                     Held::Signal(fence, value) => {
-                        if !crate::host::late_signal(fence, value) {
-                            crate::fence::set(fence as This, value);
+                        if !crate::host::late_signal(fence.as_this(), value) {
+                            crate::fence::set(fence.as_this(), value);
                         }
                     }
                 }
                 moved = true;
             }
-            if held.is_empty() {
-                lock(&WAITING).retain(|&w| w != q);
+            if held.items.is_empty() {
+                waiting_remove(q);
             }
         }
         if !moved {
             break;
         }
     }
-    stands_at_value(at_value);
+    let left_at_value = !watched_waits.is_empty();
+    stands_at_value(watched_waits);
+    left_at_value
+}
+
+/// Runs what waiting queues hold as far as their fences have been reached
+/// (`all`: all of it), each queue's in the order it was given. Called
+/// where a fence may have moved: after a signal and after a submission (a
+/// list's bottom-of-pipe write may be into a fence), never from inside
+/// one. `by` says who calls, for the count of waits to take
+/// [`RELEASING`].
+pub(crate) fn release_held(all: bool, by: Releaser) {
+    if !WAITING_NONEMPTY.load(Ordering::SeqCst) {
+        return;
+    }
+    let _zones = crate::submitzones::enter(crate::submitzones::Place::Release);
+    let mut queues = releasing(by);
+    let _ = drain_held(&mut queues, all);
+}
+
+fn parse_present_gate_wait(env_val: Option<&str>) -> std::time::Duration {
+    let ms = env_val
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    std::time::Duration::from_millis(ms.min(50))
+}
+
+/// Optional bounded grace wait (ms) at `Present` for an in-flight CPU gate
+/// write-back job to land before forcibly blowing past an unmet `Held::Value`
+/// wait. `LARP_PRESENT_GATE_WAIT_MS` (default `0` / disabled; capped at `50`).
+fn present_gate_wait() -> std::time::Duration {
+    static WAIT: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
+    *WAIT.get_or_init(|| parse_present_gate_wait(std::env::var("LARP_PRESENT_GATE_WAIT_MS").ok().as_deref()))
+}
+
+/// At a present: runs the normal pass (when `late`), optionally gives an
+/// in-flight CPU gate write a bounded grace window when
+/// `LARP_PRESENT_GATE_WAIT_MS > 0`, and then forces any remaining held work
+/// under `RELEASING`.
+fn release_held_at_present(late: bool) {
+    if !WAITING_NONEMPTY.load(Ordering::SeqCst) {
+        return;
+    }
+    let _zones = crate::submitzones::enter(crate::submitzones::Place::Release);
+    let mut queues = releasing(Releaser::Present);
+    let mut at_value = if late { drain_held(&mut queues, false) } else { false };
+    let budget = present_gate_wait();
+    if at_value && !budget.is_zero() {
+        let deadline = std::time::Instant::now() + budget;
+        let mut snap = Vec::new();
+        while at_value && std::time::Instant::now() < deadline {
+            // Release `RELEASING` while yielding briefly so helper/watcher/CPU
+            // signal paths are never blocked behind us.
+            drop(queues);
+            snap.clear();
+            snap.extend_from_slice(&lock(&WATCHED_WAITS));
+            if !snap.iter().any(|w| w.met()) {
+                std::thread::sleep(std::time::Duration::from_micros(100));
+            }
+            queues = releasing(Releaser::Present);
+            at_value = drain_held(&mut queues, false);
+        }
+    }
+    if WAITING_NONEMPTY.load(Ordering::SeqCst) {
+        let _ = drain_held(&mut queues, true);
+    }
 }
 
 /// What each waiting queue holds, for the stall report (`crate::stall`):
@@ -488,21 +698,26 @@ pub(crate) fn held_report() -> Vec<String> {
             lines.push(format!("queue {q:#x} kind {}: what it holds is locked", queue.kind));
             continue;
         };
-        let stands = match held.first() {
+        let stands = match held.items.front() {
             None => "nothing".to_string(),
-            Some(&Held::Wait(fence, value)) => {
-                format!("a wait for the fence {fence:#x} to reach {value} (now {})", crate::fence::value(fence as This))
+            Some(Held::Wait(fence, value)) => {
+                format!(
+                    "a wait for the fence {:#x} to reach {value} (now {})",
+                    fence.addr(),
+                    crate::fence::value(fence.as_this())
+                )
             }
             Some(Held::Value(wait)) => format!("{wait:?} (in memory now: {:?})", wait.now()),
             Some(Held::Run(_, order, _)) => format!("a submission of {} lists", order.len()),
-            Some(&Held::Signal(fence, value)) => format!("a signal of the fence {fence:#x} to {value}"),
+            Some(Held::Signal(fence, value)) => format!("a signal of the fence {:#x} to {value}", fence.addr()),
         };
-        let count = |f: fn(&Held) -> bool| held.iter().filter(|h| f(h)).count();
+        let count = |f: fn(&Held) -> bool| held.items.iter().filter(|h| f(h)).count();
         let signals: Vec<String> = held
+            .items
             .iter()
             .filter_map(|h| match h {
-                &Held::Signal(fence, value) => {
-                    Some(format!("{fence:#x} to {value} (now {})", crate::fence::value(fence as This)))
+                Held::Signal(fence, value) => {
+                    Some(format!("{:#x} to {value} (now {})", fence.addr(), crate::fence::value(fence.as_this())))
                 }
                 _ => None,
             })
@@ -616,6 +831,14 @@ extern "system" fn release(this: This) -> u32 {
         let one = releasing(Releaser::Queue);
         let mut waiting = lock(&WAITING);
         waiting.retain(|&q| q != this as usize);
+        let empty = waiting.is_empty();
+        WAITING_NONEMPTY.store(!empty, Ordering::SeqCst);
+        if empty {
+            // Drop `WAITING` before touching `WATCHED_WAITS` / `STANDS_AT_VALUE`
+            // is unnecessary since neither acquires `WAITING`, and `RELEASING`
+            // serializes against `drain_held`.
+            stands_at_value(Vec::new());
+        }
         (one, waiting)
     })
 }
@@ -724,12 +947,14 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     let _timed = crate::framewaits::call(crate::framewaits::Call::Signal);
     crate::framewaits::signalled(fence as usize, value);
     // A queue that waits signals after what it holds.
-    if hold(this, || Held::Signal(fence as usize, value)) {
+    if hold(this, || Held::Signal(crate::fence::FenceRef::retain(fence), value)) {
         return S_OK;
     }
     // Behind the submissions sent to the card and not waited for: the
-    // fence is set when they are settled.
-    if crate::host::late_signal(fence as usize, value) {
+    // fence is set when they are settled, and any waiting queue can order
+    // behind its host GPU fence immediately without a GPU -> CPU -> GPU stall.
+    if crate::host::late_signal(fence, value) {
+        release_held(false, Releaser::Fence);
         return S_OK;
     }
     let _ = this;
@@ -761,11 +986,23 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
         crate::capture::op(this as usize, || format!("WAIT queue kind {} for fence {fence:?} value {value} (now {now})", queue(this).kind));
         let behind = {
             let mut held = lock(&queue(this).held);
-            let behind = !held.is_empty() || now < value;
-            if behind {
-                held.push(Held::Wait(fence as usize, value));
+            if held.items.is_empty() && now < value && crate::host::late() {
+                if let Some(after) = crate::fence::pending_signal_after(fence, value) {
+                    for (b, a) in held.after.iter_mut().zip(after) {
+                        *b = (*b).max(a);
+                    }
+                    false
+                } else {
+                    held.items.push_back(Held::Wait(crate::fence::FenceRef::retain(fence), value));
+                    true
+                }
+            } else {
+                let behind = !held.items.is_empty() || now < value;
+                if behind {
+                    held.items.push_back(Held::Wait(crate::fence::FenceRef::retain(fence), value));
+                }
+                behind
             }
-            behind
         };
         if behind {
             static SEEN: AtomicU64 = AtomicU64::new(0);
@@ -779,12 +1016,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
             }
         }
         if behind {
-            {
-                let mut waiting = lock(&WAITING);
-                if !waiting.contains(&(this as usize)) {
-                    waiting.push(this as usize);
-                }
-            }
+            waiting_add(this as usize);
             // The fence may have got there meanwhile.
             release_held(false, Releaser::Queue);
         }
@@ -876,6 +1108,7 @@ impl Written {
         crate::pieces::ours(at as usize, bytes, crate::pieces::Ours::BottomOfPipe);
         // Into the heap fed in the card's memory: likewise.
         crate::heapfeed::layer_wrote(at as usize, bytes);
+        notify_value_written(at as usize, bytes);
     }
 }
 
@@ -926,9 +1159,6 @@ extern "system" fn present(
     // The present is sent ahead too: what waits for a value a flight will
     // write runs behind that flight, and nothing is settled here; what a
     // queue holds runs in its own order before anything is forced.
-    if crate::host::late() {
-        release_held(false, Releaser::Present);
-    }
     // shortcut: what a queue still holds at a present runs now, whatever
     // its fence or memory value: a wait is not kept across frames.
     //
@@ -943,11 +1173,18 @@ extern "system" fn present(
     // runs once the queue has passed the gate. Serving that faithfully
     // means a present held in the queue behind the wait and made by another
     // thread once the queue reaches it. The layer instead runs, at the
-    // present, everything a queue still holds, the wait passed unmet. A
-    // run's log shows when it happens: "a wait for a memory value was not
+    // present, everything a queue still holds, the wait passed unmet (unless
+    // `LARP_PRESENT_GATE_WAIT_MS > 0` opts into a brief bounded grace window).
+    // A run's log shows when it happens: "a wait for a memory value was not
     // met at a present" (each wait passed so, the first 16) and "a queue
     // still held a submission at a present" (once).
-    release_held(true, Releaser::Present);
+    release_held_at_present(crate::host::late());
+    {
+        static PREV_DRAWN: AtomicU64 = AtomicU64::new(0);
+        let now_drawn = crate::draw::drawn();
+        let prev = PREV_DRAWN.swap(now_drawn, Ordering::Relaxed);
+        crate::pipeline::note_present(now_drawn.saturating_sub(prev));
+    }
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     if cfg!(feature = "diagnostics") && frame.is_power_of_two() {
         let (draws, dispatches) = crate::list::take_counts();
@@ -1110,3 +1347,124 @@ const fn queue_table(newer: bool) -> [*const (); 38] {
 
 static FUNCTIONS: Table<38> = Table(queue_table(false));
 static NEWER_FUNCTIONS: Table<38> = Table(queue_table(true));
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Serializes unit tests that mutate global `WAITING` / `WAITING_NONEMPTY`.
+    static WAITING_TEST_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn waiting_nonempty_mirrors_waiting_list() {
+        let _serial = WAITING_TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = releasing(Releaser::Queue);
+        // Distinct sentinel tokens outside real allocations; cleaned up before returning.
+        const A: usize = 0xDEAD_0001;
+        const B: usize = 0xDEAD_0002;
+        assert!(!WAITING_NONEMPTY.load(Ordering::SeqCst));
+        waiting_add(A);
+        assert!(WAITING_NONEMPTY.load(Ordering::SeqCst));
+        // Duplicate add keeps a single entry.
+        waiting_add(A);
+        waiting_add(B);
+        assert_eq!(lock(&WAITING).len(), 2);
+        waiting_remove(A);
+        assert!(WAITING_NONEMPTY.load(Ordering::SeqCst));
+        waiting_remove(B);
+        assert!(!WAITING_NONEMPTY.load(Ordering::SeqCst));
+        assert!(lock(&WAITING).is_empty());
+    }
+
+    #[test]
+    fn queued_wait_and_signal_retain_fence_until_drained_or_queue_released() {
+        let _serial = WAITING_TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let make_fence = |initial: u64| -> This {
+            let mut out: This = std::ptr::null();
+            assert_eq!(
+                crate::fence::create(
+                    std::ptr::null(),
+                    initial,
+                    0,
+                    &crate::fence::FENCE_IIDS[0],
+                    &mut out,
+                ),
+                S_OK
+            );
+            out
+        };
+        let make_queue = || -> This {
+            let desc = QueueDesc {
+                kind: 0,
+                priority: 0,
+                flags: 0,
+                nodes: 0,
+            };
+            let mut q: This = std::ptr::null();
+            assert_eq!(
+                create(std::ptr::null(), &raw const desc, &QUEUE_IIDS[0], &mut q),
+                S_OK
+            );
+            q
+        };
+        let release_com = |obj: This| -> u32 {
+            let rel: extern "system" fn(This) -> u32 =
+                unsafe { std::mem::transmute(*(*obj).table().add(2)) };
+            rel(obj)
+        };
+        let refs = |obj: This| -> u32 {
+            object::add_ref(obj);
+            release_com(obj)
+        };
+
+        let (q, gate, signalled) = (make_queue(), make_fence(0), make_fence(0));
+        assert_eq!(refs(gate), 1);
+        assert_eq!(wait(q, gate, 1), S_OK);
+        assert_eq!(refs(gate), 2, "held wait must retain its fence");
+        assert_eq!(signal(q, signalled, 3), S_OK);
+        assert_eq!(refs(signalled), 2, "held signal must retain its fence");
+
+        // Title releases its own reference while the wait is still queued:
+        // the fence stays alive until the wait is drained.
+        assert_eq!(release_com(gate), 1);
+        assert_eq!(crate::fence::value(gate), 0);
+
+        crate::fence::set(gate, 1);
+        {
+            let mut queues = releasing(Releaser::Fence);
+            drain_held(&mut queues, false);
+        }
+        assert_eq!(crate::fence::value(signalled), 3);
+        assert_eq!(refs(signalled), 1, "drained signal must drop its fence reference");
+        assert!(lock(&queue(q).held).items.is_empty());
+        assert_eq!(release_com(signalled), 0);
+        assert_eq!(release_com(q), 0);
+
+        // Releasing a queue that still holds a pending wait drops its fence reference.
+        let (q, gate) = (make_queue(), make_fence(0));
+        assert_eq!(wait(q, gate, 1), S_OK);
+        assert_eq!(refs(gate), 2);
+        assert_eq!(release_com(q), 0);
+        assert_eq!(refs(gate), 1, "releasing the queue must drop held fence references");
+        assert_eq!(release_com(gate), 0);
+    }
+
+    #[test]
+    fn present_gate_wait_defaults_to_zero_and_clamps() {
+        use std::time::Duration;
+        assert_eq!(parse_present_gate_wait(None), Duration::ZERO);
+        assert_eq!(parse_present_gate_wait(Some("0")), Duration::ZERO);
+        assert_eq!(parse_present_gate_wait(Some(" 12 ")), Duration::from_millis(12));
+        assert_eq!(parse_present_gate_wait(Some("500")), Duration::from_millis(50));
+        assert_eq!(parse_present_gate_wait(Some("bad")), Duration::ZERO);
+    }
+
+    #[test]
+    fn ranges_overlap_checks_half_open_and_empty_spans() {
+        assert!(ranges_overlap(0x1000, 8, 0x1004, 4));
+        assert!(ranges_overlap(0x1004, 4, 0x1000, 8));
+        assert!(!ranges_overlap(0x1000, 4, 0x1004, 4));
+        assert!(!ranges_overlap(0x1000, 0, 0x1000, 4));
+        assert!(!ranges_overlap(0x1000, 4, 0x1000, 0));
+    }
+}

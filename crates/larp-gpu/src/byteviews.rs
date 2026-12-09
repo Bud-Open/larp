@@ -101,6 +101,11 @@ fn by_offset(device: &ID3D12Device) -> Option<&'static ByOffset> {
         .as_ref()
 }
 
+/// Whether byte-offset buffer shader resource views are enabled and supported by `device`.
+pub(crate) fn supported(device: &ID3D12Device) -> bool {
+    by_offset(device).is_some()
+}
+
 /// The buffer view `desc` (dimension BUFFER) of `buffer` into the slot `at`:
 /// by byte offset where the device has it, else by element. `element` is the
 /// bytes of one of its elements (4 for a raw view, the stride of a

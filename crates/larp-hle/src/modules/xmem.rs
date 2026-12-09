@@ -20,8 +20,8 @@ use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER,
     MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
     MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
-    MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, SEC_COMMIT,
-    SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQueryEx,
+    MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, SEC_RESERVE,
+    UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQueryEx,
 };
 use windows_sys::Win32::System::ProcessStatus::{
     K32GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION,
@@ -36,6 +36,84 @@ const MIB: usize = 1 << 20;
 
 /// Standard memory the title has handed to the system.
 static TRANSFERRED: AtomicUsize = AtomicUsize::new(0);
+
+// The title's own memory, for `XMemGetWorkingSetStatistics`: what it got
+// from this module, counted apart from the rest of the process (the
+// layer's own memory and the card's copies of title memory).
+// shortcut: memory the title gets from the host directly (its imports of
+// `VirtualAlloc` and the heap functions) is not in it.
+
+/// Reservations made by `XMemVirtualAlloc` (not placeholders), by base:
+/// their size. Their committed private pages are the title's.
+static RESERVATIONS: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
+/// Bytes of `XMemAllocDefault` blocks not freed yet (outside 32-bit
+/// memory, which is a reservation above).
+static HEAP_BYTES: AtomicUsize = AtomicUsize::new(0);
+/// Bytes of physical pages allocated and not freed yet.
+static PHYSICAL_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+/// The committed private bytes of `reservations`; a reservation found
+/// released (free, or another allocation's) is forgotten.
+fn committed_private(reservations: &mut BTreeMap<usize, usize>) -> usize {
+    use windows_sys::Win32::System::Memory::{MEM_FREE, MEM_PRIVATE, VirtualQuery};
+    let mut total = 0;
+    reservations.retain(|&base, &mut size| {
+        let end = base.saturating_add(size);
+        let mut at = base;
+        while at < end {
+            // SAFETY: MEMORY_BASIC_INFORMATION is plain data.
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            // SAFETY: queries our own address space into `info`.
+            let known = unsafe { VirtualQuery(at as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } != 0;
+            if !known || info.RegionSize == 0 {
+                break;
+            }
+            if at == base && (info.State == MEM_FREE || info.AllocationBase as usize != base) {
+                return false;
+            }
+            let next = (info.BaseAddress as usize).saturating_add(info.RegionSize).min(end);
+            if next <= at {
+                break;
+            }
+            if info.State == MEM_COMMIT && info.Type == MEM_PRIVATE {
+                total += next - at;
+            }
+            at = next;
+        }
+        true
+    });
+    total
+}
+
+/// The title's own memory in use: what it committed of its `XMemVirtualAlloc`
+/// reservations, its `XMemAllocDefault` blocks and its physical pages. Walked
+/// again at most every 250 ms (the title asks often).
+fn title_used() -> usize {
+    use std::time::{Duration, Instant};
+    static LAST: Mutex<Option<(Instant, usize)>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, used)) = *last
+        && at.elapsed() < Duration::from_millis(250)
+    {
+        return used;
+    }
+    let private = committed_private(&mut RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()));
+    let used = private + HEAP_BYTES.load(Ordering::Relaxed) + PHYSICAL_BYTES.load(Ordering::Relaxed);
+    *last = Some((Instant::now(), used));
+    used
+}
+
+/// `LARP_TITLE_MEMORY=title`: tell the title its own memory as what it uses
+/// ([`title_used`]). Otherwise (`process`, the default) all the process has
+/// committed, as before.
+fn report_title_memory() -> bool {
+    static TITLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *TITLE.get_or_init(|| {
+        let title = std::env::var("LARP_TITLE_MEMORY").is_ok_and(|v| v.trim().eq_ignore_ascii_case("title"));
+        tracing::info!(title, "title memory: what the title is told it uses (LARP_TITLE_MEMORY=title|process)");
+        title
+    })
+}
 
 // Console additions to the host's flags.
 /// 2 MiB pages; the host reads this bit as large pages, which need a
@@ -162,6 +240,10 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     if !at.is_null() {
         larp_gpu::regions::reserved(at as usize, size, asked_kind, flags, asked_protect, !base.is_null());
+        // A new reservation of the title's (a commit inside one is in it).
+        if kind & MEM_RESERVE != 0 && kind & MEM_RESERVE_PLACEHOLDER == 0 {
+            RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).insert(at as usize, size);
+        }
     }
     if on_demand && !at.is_null() {
         larp_gpu::wcdemand::reserved(at as usize, size, protect);
@@ -307,6 +389,7 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
     if block.is_null() {
         return block.cast();
     }
+    HEAP_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
     // SAFETY: the block holds the alignment (at least the header) and then
     // `size` bytes.
     unsafe {
@@ -332,6 +415,7 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
         }
         let user = address.cast::<u8>();
         let [size, align] = user.sub(HEADER).cast::<[usize; 2]>().read();
+        HEAP_BYTES.fetch_sub(size, Ordering::Relaxed);
         dealloc(
             user.sub(align),
             Layout::from_size_align_unchecked(size, align),
@@ -397,10 +481,9 @@ pub fn alias_pool_pages(count: usize) {
         //   view of physical pages (a reserved page of a mapped view made
         //   by another library in the process is committed as well, and
         //   warned of below as the pool's: the address it names tells);
-        // - a section committed whole has no reserved page;
-        // - a section made reserved because it could not be committed whole
-        //   has every page of a view committed (`commit`) before the change
-        //   that maps it ends, or the view is taken away again;
+        // - a non-alias section has every page of a view committed (`commit`)
+        //   before the change that maps it ends, or the view is taken away
+        //   again;
         // - during a change, a fault inside it is waited out by
         //   `larp_gpu::title_memory_remapping`'s handler, which is registered
         //   after this one (at the first change; this one before the title
@@ -446,24 +529,29 @@ pub fn alias_pool_pages(count: usize) {
 
 
 /// Which places of a section (64 KiB each, in order) hold a page, a bit
-/// each, and where the search for a free one starts.
+/// each, how many views map each place, and where the search for a free
+/// one starts.
 #[derive(Default)]
 struct Places {
     taken: Vec<u64>,
+    mapped: Vec<u32>,
     next: usize,
 }
 
 impl Section {
     /// Takes a place for a page: `wanted` if it is in the section and
-    /// free, else the first free one. There is one for every page of the
-    /// allocation, and none is given back.
+    /// free, else the first free one. Freed places are returned by
+    /// [`Self::give`] once no view maps them.
     fn take(&self, wanted: Option<usize>) -> usize {
         let n = self.2 / PAGE;
         let mut places = self.3.lock().unwrap_or_else(|e| e.into_inner());
         if places.taken.is_empty() {
             places.taken = vec![0; n.div_ceil(64)];
         }
-        let free = |places: &Places, i: usize| places.taken[i / 64] >> (i % 64) & 1 == 0;
+        let free = |places: &Places, i: usize| {
+            places.taken[i / 64] >> (i % 64) & 1 == 0
+                && places.mapped.get(i).copied().unwrap_or(0) == 0
+        };
         let at = match wanted.filter(|&i| i < n && free(&places, i)) {
             Some(i) => i,
             None => {
@@ -475,6 +563,45 @@ impl Section {
         };
         places.taken[at / 64] |= 1 << (at % 64);
         at
+    }
+
+    /// Returns a freed page's place bit in [`Places::taken`] for reuse.
+    /// If a view still maps it, [`Self::view_removed`] rewinds `next` when
+    /// the last view is unmapped.
+    fn give(&self, at: usize) {
+        let mut places = self.3.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(word) = places.taken.get_mut(at / 64) {
+            *word &= !(1 << (at % 64));
+            if places.mapped.get(at).copied().unwrap_or(0) == 0 {
+                places.next = places.next.min(at);
+            }
+        }
+    }
+
+    /// Notes that a view now maps `count` slices starting at `start`.
+    fn view_added(&self, start: usize, count: usize) {
+        let n = self.2 / PAGE;
+        let mut places = self.3.lock().unwrap_or_else(|e| e.into_inner());
+        if places.mapped.is_empty() {
+            places.mapped = vec![0; n];
+        }
+        for i in start..start.saturating_add(count).min(n) {
+            places.mapped[i] += 1;
+        }
+    }
+
+    /// Notes that a view over `count` slices starting at `start` was removed,
+    /// rewinding `next` for any already-freed slice whose last view went away.
+    fn view_removed(&self, start: usize, count: usize) {
+        let mut places = self.3.lock().unwrap_or_else(|e| e.into_inner());
+        for i in start..start.saturating_add(count).min(places.mapped.len()) {
+            places.mapped[i] = places.mapped[i].saturating_sub(1);
+            if places.mapped[i] == 0
+                && places.taken.get(i / 64).is_some_and(|w| w >> (i % 64) & 1 == 0)
+            {
+                places.next = places.next.min(i);
+            }
+        }
     }
 }
 
@@ -535,6 +662,16 @@ impl Placeholders {
     /// Whether `[base, base + len)` is known to be exactly one placeholder.
     fn exact(&self, base: usize, len: usize) -> bool {
         self.0.get(&base) == Some(&len)
+    }
+
+    /// Whether a placeholder is known to start at `at`.
+    fn starts(&self, at: usize) -> bool {
+        self.0.contains_key(&at)
+    }
+
+    /// Whether a placeholder is known to end at `at`.
+    fn ends(&self, at: usize) -> bool {
+        self.0.range(..at).next_back().is_some_and(|(&start, &len)| start + len == at)
     }
 
     /// Forgets the placeholders known to meet `[base, base + len)`.
@@ -642,37 +779,21 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     let Some(size) = n.checked_mul(PAGE).filter(|&s| s > 0) else {
         return 0;
     };
-    // A pagefile-backed section of `size` bytes, committed whole. Under
-    // Wine it is a sparse file, free until touched; on Windows it is
-    // charged to the commit limit at once, and the title asks for 6.1 GiB
-    // at a time, which a busy host may not have (errors 1450, 1455): then a
-    // reserved section, its pages committed when first mapped or written
-    // (`commit`).
-    let make = |kind| {
-        // SAFETY: plain section creation.
-        unsafe {
-            CreateFileMappingW(
-                INVALID_HANDLE_VALUE,
-                std::ptr::null(),
-                PAGE_READWRITE | kind,
-                (size as u64 >> 32) as u32,
-                size as u32,
-                std::ptr::null(),
-            )
-        }
+    // A pagefile-backed section of `size` bytes, reserved upfront and
+    // committed as views are mapped (`commit`), or on first touch for the
+    // alias pool (`alias_pool_pages`), avoiding charging multi-GiB
+    // allocations against the host commit limit upfront.
+    // SAFETY: plain section creation.
+    let handle = unsafe {
+        CreateFileMappingW(
+            INVALID_HANDLE_VALUE,
+            std::ptr::null(),
+            PAGE_READWRITE | SEC_RESERVE,
+            (size as u64 >> 32) as u32,
+            size as u32,
+            std::ptr::null(),
+        )
     };
-    let pool = n == ALIAS_POOL_PAGES.load(std::sync::atomic::Ordering::Relaxed);
-    let mut handle = if pool { make(SEC_RESERVE) } else { make(SEC_COMMIT) };
-    let whole = !pool && !handle.is_null();
-    if !whole && !pool {
-        let error = std::io::Error::last_os_error();
-        tracing::warn!(
-            n,
-            %error,
-            "physical pages: a section could not be committed whole, made reserved with its pages committed as they are mapped"
-        );
-        handle = make(SEC_RESERVE);
-    }
     if handle.is_null() {
         let error = std::io::Error::last_os_error();
         tracing::warn!(n, %error, "XMemAllocatePhysicalPages: failed");
@@ -685,9 +806,12 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         flags = format_args!("{flags:#x}"),
         "XMemAllocatePhysicalPages: allocated"
     );
-    // Every page of a section committed whole is committed.
-    let committed = (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(if whole { u64::MAX } else { 0 })).collect();
+    let pool = n == ALIAS_POOL_PAGES.load(std::sync::atomic::Ordering::Relaxed);
+    let committed = (0..n.div_ceil(64))
+        .map(|_| std::sync::atomic::AtomicU64::new(0))
+        .collect();
     let section = Arc::new(Section(handle, committed, size, Mutex::default(), pool));
+    PHYSICAL_BYTES.fetch_add(size, Ordering::Relaxed);
     let mut physical = physical();
     let first = physical.next_page;
     physical.next_page += n * FRAMES;
@@ -713,7 +837,12 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
     let mut physical = physical();
     for i in 0..n {
         // SAFETY: the title passes `n` page numbers.
-        physical.pages.remove(&unsafe { *pages.add(i) });
+        if let Some(page) = physical.pages.remove(&unsafe { *pages.add(i) }) {
+            PHYSICAL_BYTES.fetch_sub(PAGE, Ordering::Relaxed);
+            if let Some(place) = page.place {
+                page.section.give(place);
+            }
+        }
     }
     1
 }
@@ -728,42 +857,66 @@ pub extern "system" fn XMemMapPhysicalPages(
     let base = address as usize;
     #[cfg(feature = "diagnostics")]
     count_change(n, !pages.is_null());
-    let mut physical = physical();
     // Pages already shown where the title maps them are left as they are.
     // Each change of mapping takes whole views away and maps them again,
     // and under Wine each of those holds the lock over the process's memory
     // map across wineserver requests, which every write-watch asking and
     // protection change of ours waits for. Pages that stay where they are
     // show the same bytes: nothing is told to the GPU side either.
-    if !pages.is_null() && n > 0 {
-        // SAFETY: the title passes `n` page numbers.
-        let wanted = unsafe { std::slice::from_raw_parts(pages, n) };
-        if shown_already(&physical, base, wanted) {
-            larp_gpu::mapping_note(3, n as u64);
-            return address;
-        }
-    }
+    //
     // Until the pages are mapped again: `unmap` takes whole views away and
     // maps what stays of them again, and a mapped view is a reservation
     // until it is committed. A read of title memory in place must not fall
     // into that gap (`larp_gpu::title_memory_remapping`); reads of other
     // bytes go on.
     //
-    // The table is held across that wait, so a change that waits for a
-    // reader in place stops every other mapping call (and `mapped_pages`
-    // gives nothing) until the read ends. What that costs is the log's
-    // "ms of them waiting for reads in place" on the line of changes of
-    // title memory's mapping. No exception handler needs the table
-    // (`alias_pool_pages`), so a fault never waits on it. When
-    // that figure is no longer zero, the steps that lift it: under the table,
-    // compute the range and whether it is shown already; let the table go;
-    // wait for the readers holding nothing; take the table again and compute
-    // the range again; go on if it lies inside the range waited for, else
-    // wait again over the union of the two. The lock order is then the
-    // spans' wait before the table, never the table and then the wait.
-    let (from, to) = reach(&physical, base, n * PAGE);
-    let (from, to) = if pages.is_null() { (from, to) } else { joins(&physical, from, to) };
-    let _changing = larp_gpu::title_memory_remapping(from, to - from);
+    // The table is released across that wait so other mapping calls and
+    // `mapped_pages` do not stall behind a reader in place: compute the
+    // range and whether it is shown already under the table, drop it, wait
+    // for readers holding nothing, re-acquire the table and recompute the
+    // range, and proceed once it lies inside the range waited for (else
+    // retry over the union). The lock order is always the spans' wait
+    // before the table, never the table and then the wait.
+    let range = |physical: &Physical| {
+        let (from, to) = reach(physical, base, n * PAGE);
+        if pages.is_null() { (from, to) } else { joins(physical, from, to) }
+    };
+    let _changing;
+    let mut physical = {
+        let lock = physical();
+        if !pages.is_null() && n > 0 {
+            // SAFETY: the title passes `n` page numbers.
+            let wanted = unsafe { std::slice::from_raw_parts(pages, n) };
+            if shown_already(&lock, base, wanted) {
+                larp_gpu::mapping_note(3, n as u64);
+                return address;
+            }
+        }
+        let (mut from, mut to) = range(&lock);
+        drop(lock);
+        loop {
+            let changing = larp_gpu::title_memory_remapping(from, to - from);
+            let lock = physical();
+            if !pages.is_null() && n > 0 {
+                // SAFETY: the title passes `n` page numbers.
+                let wanted = unsafe { std::slice::from_raw_parts(pages, n) };
+                if shown_already(&lock, base, wanted) {
+                    drop(lock);
+                    drop(changing);
+                    larp_gpu::mapping_note(3, n as u64);
+                    return address;
+                }
+            }
+            let (new_from, new_to) = range(&lock);
+            if new_from >= from && new_to <= to {
+                _changing = changing;
+                break lock;
+            }
+            (from, to) = (from.min(new_from), to.max(new_to));
+            drop(lock);
+            drop(changing);
+        }
+    };
     unmap(&mut physical, base, n * PAGE);
     if pages.is_null() {
         return address;
@@ -1047,9 +1200,10 @@ fn joins(physical: &Physical, from: usize, to: usize) -> (usize, usize) {
 /// told so (`larp_gpu::title_memory_view_again`: as for what stays of a
 /// view `unmap` cuts).
 fn lift(physical: &mut Physical, at: usize) {
-    let Some((size, _)) = physical.views.remove(&at) else {
+    let Some((size, slice)) = physical.views.remove(&at) else {
         return;
     };
+    slice.section.view_removed(slice.index, size / PAGE);
     larp_gpu::title_memory_view_again(at, size);
     // SAFETY: a view we mapped; it becomes a placeholder again.
     let unmapped = larp_gpu::mapping_call(true, || unsafe {
@@ -1066,11 +1220,29 @@ fn lift(physical: &mut Physical, at: usize) {
 /// placeholders that hold them, which makes the range's ends placeholder
 /// ends, and those between are joined. Whether it is one now. None of that
 /// asks the server anything under Wine.
+///
+/// An end of the range known to be a placeholder's end already is not split
+/// out first. A view lifted to be joined leaves a placeholder of exactly its
+/// range ([`lift`]), so a page that joins the view before it finds the
+/// range's start known: at one frame reset the title mapped 28,700 pages one
+/// by one, each joining the view before it, and each join split a first page
+/// out that the joining put back. If the join fails without a split the
+/// belief was wrong, and the range is joined with both, as it was before.
 fn join(physical: &mut Physical, base: usize, len: usize) -> bool {
     if physical.placeholders.exact(base, len) {
         return true;
     }
-    for edge in [base, base + len - PAGE] {
+    let known = [physical.placeholders.starts(base), physical.placeholders.ends(base + len)];
+    join_split(physical, base, len, known) || (known != [false; 2] && join_split(physical, base, len, [false; 2]))
+}
+
+/// [`join`] with the range's first and last page split out, but for the
+/// ends `spared` (the start, the end).
+fn join_split(physical: &mut Physical, base: usize, len: usize, spared: [bool; 2]) -> bool {
+    for (edge, spared) in [base, base + len - PAGE].into_iter().zip(spared) {
+        if spared {
+            continue;
+        }
         // SAFETY: splits a placeholder around one page (failing harmlessly
         // when the page is the whole placeholder); acts only on
         // placeholders.
@@ -1189,7 +1361,10 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice, fresh: (u
     // What the range shows now: what the GPU side reads in place, and the
     // addresses that show the same bytes (`larp_gpu` `titleviews`).
     larp_gpu::title_memory_view(base, len, slice.section.0 as usize, (slice.index * PAGE) as u64);
-    physical.views.insert(base, (len, slice));
+    slice.section.view_added(slice.index, len / PAGE);
+    if let Some((old_len, old_slice)) = physical.views.insert(base, (len, slice)) {
+        old_slice.section.view_removed(old_slice.index, old_len / PAGE);
+    }
     larp_gpu::title_memory_view_call(true, len / PAGE, physical.views.len());
     true
 }
@@ -1302,6 +1477,7 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         let Some((size, slice)) = physical.views.remove(&at) else {
             continue;
         };
+        slice.section.view_removed(slice.index, size / PAGE);
         // The part that goes shows nothing from here on; the rest is mapped
         // again below at the same addresses and shows what it showed: the
         // GPU side gives up its guards there (the new views are read-write)
@@ -1364,8 +1540,8 @@ pub struct WorkingSet {
     pub kernel_pool_limit: u32,
 }
 
-/// The title's budget and our process's commit as what it uses. No tools
-/// memory: a retail console.
+/// The title's budget and what it uses (see below). No tools memory: a
+/// retail console.
 // shortcut: all fields are filled whatever the flags ask for, and use is
 // not split by bandwidth class (GPU-optimal use reads 0); track
 // allocations per class if a title budgets from that field.
@@ -1380,28 +1556,31 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
     // SAFETY: our own process and a sized structure.
     unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
     let (gpu_optimal, standard) = larp_gpu::console::current().title_memory();
+    // "Used" was all the process has committed, the layer's own memory and
+    // the card's included (27 GB in one run's gameplay against a limit of
+    // 13.5 GB): a title that budgets its streaming from these two figures
+    // believes it is far over its limit. The title's own memory
+    // ([`title_used`]) is told with `LARP_TITLE_MEMORY=title`; both are
+    // logged, to compare.
+    let own = title_used();
+    let process = counters.PagefileUsage;
     let stats = WorkingSet {
         title_limit: gpu_optimal + standard - TRANSFERRED.load(Ordering::Relaxed),
-        title_used: counters.PagefileUsage,
+        title_used: if report_title_memory() { own } else { process },
         gpu_optimal_limit: gpu_optimal,
         ..Default::default()
     };
-    // What the title is told, logged at the first asking and at every
-    // 1,024th: "used" is all the process has committed, the layer's own
-    // memory and the card's included (27 GB in one run's gameplay against a
-    // limit of 13.5 GB). A title that budgets its streaming from these two
-    // figures believes it is far over its limit.
-    // shortcut: the figure is not yet the title's own memory alone (its
-    // heaps and the pages it mapped); count those if this line shows the
-    // title asking.
+    // What the title is told, logged at the first asking and at every 1,024th.
     static ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let asked = ASKED.fetch_add(1, Ordering::Relaxed);
     if asked.is_multiple_of(1024) {
-        tracing::debug!(
+        tracing::info!(
             asked = asked + 1,
             which = _which,
             limit_mb = stats.title_limit >> 20,
-            used_mb = stats.title_used >> 20,
+            told_mb = stats.title_used >> 20,
+            title_mb = own >> 20,
+            process_mb = process >> 20,
             "title memory: the title asked how much it uses"
         );
     }
@@ -1451,5 +1630,182 @@ pub(crate) fn module() -> HleModule {
             hle_export!(XMemGetWorkingSetStatistics),
             hle_export!(XMemTransferMemory),
         ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A reservation counts what is committed of it, and is forgotten once
+    /// released.
+    #[test]
+    fn title_memory_counts_committed_pages_of_its_reservations() {
+        const SIZE: usize = 4 * MIB;
+        // SAFETY: a fresh reservation of our own.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), SIZE, MEM_RESERVE, PAGE_NOACCESS) } as usize;
+        assert_ne!(base, 0);
+        let mut reservations = BTreeMap::from([(base, SIZE)]);
+        assert_eq!(committed_private(&mut reservations), 0, "reserved only");
+        // Two separate committed ranges: 64 KiB at the start, 1 MiB at 2 MiB.
+        for (at, len) in [(base, 64 << 10), (base + 2 * MIB, MIB)] {
+            // SAFETY: inside the reservation.
+            assert!(!unsafe { VirtualAlloc(at as *const c_void, len, MEM_COMMIT, PAGE_READWRITE) }.is_null());
+        }
+        assert_eq!(committed_private(&mut reservations), (64 << 10) + MIB);
+        assert_eq!(reservations.len(), 1);
+        // SAFETY: our reservation, released whole.
+        assert_ne!(unsafe { VirtualFree(base as *mut c_void, 0, MEM_RELEASE) }, 0);
+        assert_eq!(committed_private(&mut reservations), 0);
+        assert!(reservations.is_empty(), "a released reservation is forgotten");
+    }
+
+    /// `XMemAllocDefault` blocks count while they live.
+    #[test]
+    fn title_memory_counts_default_allocator_blocks() {
+        let before = HEAP_BYTES.load(Ordering::Relaxed);
+        let block = XMemAllocDefault(1000, 0);
+        assert!(!block.is_null());
+        assert!(HEAP_BYTES.load(Ordering::Relaxed) >= before + 1000);
+        XMemFreeDefault(block, 0);
+        assert_eq!(HEAP_BYTES.load(Ordering::Relaxed), before);
+    }
+
+    /// A reservation of `PAGES` placeholder pages cut at `cuts` (pages from
+    /// its start), with the placeholders `known` (start and length in
+    /// pages) believed, and a view mapped in place of the placeholder that
+    /// starts at page `view`: its base and the beliefs.
+    fn placeholders_cut(cuts: &[usize], known: &[(usize, usize)], view: Option<usize>) -> (usize, Physical) {
+        // SAFETY: reserves a placeholder of our own.
+        let base = unsafe {
+            VirtualAlloc2(
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                PAGES * PAGE,
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                PAGE_NOACCESS,
+                std::ptr::null_mut(),
+                0,
+            )
+        } as usize;
+        assert_ne!(base, 0);
+        let mut from = 0;
+        for &cut in cuts {
+            // SAFETY: splits `[from, cut)` out of the placeholder that is the reservation's rest.
+            let split = unsafe {
+                VirtualFree((base + from * PAGE) as *mut c_void, (cut - from) * PAGE, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)
+            };
+            assert_ne!(split, 0);
+            if view == Some(from) {
+                let len = (cut - from) * PAGE;
+                // SAFETY: a section of our own, mapped in place of the
+                // placeholder just split out; the view keeps the section.
+                let mapped = unsafe {
+                    let section =
+                        CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE | SEC_RESERVE, 0, len as u32, std::ptr::null());
+                    assert!(!section.is_null());
+                    let mapped = MapViewOfFile3(
+                        section,
+                        GetCurrentProcess(),
+                        (base + from * PAGE) as *const c_void,
+                        0,
+                        len,
+                        MEM_REPLACE_PLACEHOLDER,
+                        PAGE_READWRITE,
+                        std::ptr::null_mut(),
+                        0,
+                    );
+                    CloseHandle(section);
+                    mapped
+                };
+                assert_eq!(mapped.Value as usize, base + from * PAGE);
+            }
+            from = cut;
+        }
+        let mut physical = Physical::default();
+        for &(at, len) in known {
+            physical.placeholders.0.insert(base + at * PAGE, len * PAGE);
+        }
+        (base, physical)
+    }
+    const PAGES: usize = 16;
+
+    /// The placeholders (and a view in place of one) the system has over the
+    /// reservation at `base` (start and length in pages), which are then
+    /// released.
+    fn placeholders_there(base: usize) -> Vec<(usize, usize)> {
+        let (mut there, mut at) = (Vec::new(), base);
+        while at < base + PAGES * PAGE {
+            // SAFETY: a plain query of our own reservation.
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            let got = unsafe { VirtualQueryEx(GetCurrentProcess(), at as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
+            assert_ne!(got, 0);
+            assert_eq!(info.AllocationBase as usize, at, "a placeholder starts where the one before ends");
+            there.push(((at - base) / PAGE, info.RegionSize / PAGE));
+            // SAFETY: releases a placeholder of our own, or takes our view away.
+            let released = unsafe {
+                if info.Type == windows_sys::Win32::System::Memory::MEM_MAPPED {
+                    UnmapViewOfFile2(GetCurrentProcess(), MEMORY_MAPPED_VIEW_ADDRESS { Value: at as *mut c_void }, 0)
+                } else {
+                    VirtualFree(at as *mut c_void, 0, MEM_RELEASE)
+                }
+            };
+            assert_ne!(released, 0);
+            at += info.RegionSize;
+        }
+        there
+    }
+
+    /// `join` leaves what it left when it split both ends out every time
+    /// (`join_split` with nothing spared, which is the body it had): the same
+    /// answer, the same placeholders in the system and the same beliefs,
+    /// whether the ends are known, unknown or wrongly believed, and where
+    /// the range cannot be joined (it lies over a mapped view).
+    #[test]
+    fn a_join_that_spares_known_ends_leaves_what_both_splits_left() {
+        type Case = (&'static str, &'static [usize], &'static [(usize, usize)], (usize, usize), Option<usize>);
+        let cases: [Case; 10] = [
+            ("a page joins the view lifted before it", &[2, 6], &[(2, 4)], (2, 5), None),
+            ("a page joins the view lifted after it", &[7, 11], &[(7, 4)], (6, 5), None),
+            ("a page between two views lifted", &[2, 6, 7, 10], &[(2, 4), (7, 3)], (2, 8), None),
+            ("nothing known", &[], &[], (3, 5), None),
+            ("pages taken away one by one", &[4, 5, 6, 7, 8], &[(4, 1), (5, 1), (6, 1), (7, 1)], (4, 4), None),
+            ("a start wrongly believed", &[], &[(3, 2)], (3, 5), None),
+            ("an end wrongly believed", &[2], &[(2, 6)], (2, 5), None),
+            ("both ends wrongly believed", &[], &[(3, 2), (6, 2)], (3, 5), None),
+            ("a view after the view lifted", &[2, 6, 8], &[(2, 4)], (2, 5), Some(6)),
+            ("a view in a range with nothing known", &[4, 6], &[], (3, 5), Some(4)),
+        ];
+        for (what, cuts, known, (at, len), view) in cases {
+            let after = |spare: bool| {
+                let (base, mut physical) = placeholders_cut(cuts, known, view);
+                let joined = if spare {
+                    join(&mut physical, base + at * PAGE, len * PAGE)
+                } else {
+                    join_split(&mut physical, base + at * PAGE, len * PAGE, [false; 2])
+                };
+                let believed: Vec<(usize, usize)> =
+                    physical.placeholders.0.iter().map(|(&start, &len)| ((start - base) / PAGE, len / PAGE)).collect();
+                (joined, placeholders_there(base), believed)
+            };
+            let (spared, both) = (after(true), after(false));
+            assert_eq!(spared, both, "{what}");
+            assert_eq!(spared.0, view.is_none(), "{what}");
+            // Joined: one placeholder of exactly the range, and known to be.
+            assert_eq!(spared.1.contains(&(at, len)), spared.0, "{what}: the system's, {:?}", spared.1);
+            assert_eq!(spared.2.contains(&(at, len)), spared.0, "{what}: believed, {:?}", spared.2);
+        }
+    }
+
+    /// What `Placeholders::starts` and `ends` say of the placeholders known.
+    #[test]
+    fn placeholders_known_to_start_and_end() {
+        let mut known = Placeholders::default();
+        known.one(4 * PAGE, 2 * PAGE);
+        assert!(known.starts(4 * PAGE) && known.ends(6 * PAGE));
+        assert!(!known.starts(5 * PAGE) && !known.starts(6 * PAGE));
+        assert!(!known.ends(4 * PAGE) && !known.ends(5 * PAGE) && !known.ends(7 * PAGE));
+        known.one(6 * PAGE, PAGE);
+        assert!(known.starts(6 * PAGE) && known.ends(6 * PAGE) && known.ends(7 * PAGE));
     }
 }

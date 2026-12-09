@@ -336,10 +336,47 @@ pub(crate) struct ListedShaders<'a>(HashMap<String, (blake3::Hash, &'a [u8], Opt
 
 impl<'a> ListedShaders<'a> {
     pub(crate) fn new(bytes: &'a [u8]) -> Self {
-        let mut entries = HashMap::new();
-        visit_shaders(bytes, |full, container| {
-            entries.insert(full.to_hex()[..16].to_owned(), (full, container, None));
+        if !bytes.starts_with(SHADERS_TAG) {
+            return Self(HashMap::new());
+        }
+        // Scan record boundaries sequentially (length-prefixed, very fast),
+        // then BLAKE3-hash the containers in parallel when the catalog is large.
+        let mut at = Reader(&bytes[SHADERS_TAG.len()..]);
+        let mut containers: Vec<&'a [u8]> = Vec::new();
+        while let Some(container) = at.u32().and_then(|len| at.bytes(len as usize)) {
+            containers.push(container);
+        }
+        let mut entries = HashMap::with_capacity(containers.len());
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get().clamp(1, 8));
+        if containers.len() < 64 || threads <= 1 {
+            for container in containers {
+                let full = blake3::hash(container);
+                entries.insert(full.to_hex()[..16].to_owned(), (full, container, None));
+            }
+            return Self(entries);
+        }
+        let chunk_size = containers.len().div_ceil(threads);
+        let hashed: Vec<Vec<(String, blake3::Hash, &'a [u8])>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = containers
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    scope.spawn(move || {
+                        let mut out = Vec::with_capacity(chunk.len());
+                        for &container in chunk {
+                            let full = blake3::hash(container);
+                            out.push((full.to_hex()[..16].to_owned(), full, container));
+                        }
+                        out
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap_or_default()).collect()
         });
+        for part in hashed {
+            for (short, full, container) in part {
+                entries.insert(short, (full, container, None));
+            }
+        }
         Self(entries)
     }
 
@@ -361,27 +398,33 @@ pub(crate) fn quads() -> HashSet<String> {
 pub(crate) struct Listed {
     /// Stage and container hash, as `Shader` has them.
     pub(crate) shaders: Vec<(&'static str, String)>,
-    /// A stream's subobjects, type and data; `None` if it was no stream.
-    state: Option<Vec<(u32, Vec<u8>)>>,
+    /// Raw subobject stream (`kind: u32, len: u32, data: [u8; len]`, repeated);
+    /// `None` if it was no stream. Kept as one flat buffer instead of a `Vec`
+    /// per subobject to avoid ~1M tiny heap allocations when loading ~100k records.
+    state: Option<Vec<u8>>,
 }
 
 impl Listed {
     /// The graphics state the title's call made of these subobjects.
     pub(crate) fn graphics(&self) -> Option<Box<GraphicsState>> {
         let mut graphics = Box::new(GraphicsState::default());
-        for (kind, data) in self.state.as_ref()? {
-            if *kind == INPUT_LAYOUT {
+        let mut at = Reader(self.state.as_deref()?);
+        while !at.0.is_empty() {
+            let Some(kind) = at.u32() else { break };
+            let Some(len) = at.u32().map(|n| n as usize) else { break };
+            let Some(data) = at.bytes(len) else { break };
+            if kind == INPUT_LAYOUT {
                 let Some((names, elements)) = input_layout(data) else { continue };
                 let layout =
                     D3D12_INPUT_LAYOUT_DESC { pInputElementDescs: elements.as_ptr(), NumElements: elements.len() as u32 };
                 let mut subobject = [0u64; 3];
-                subobject[0] = u64::from(*kind);
+                subobject[0] = u64::from(kind);
                 // SAFETY: the layout fits at +8 of the 24 bytes; the state
                 // copies the elements and their names (`names` and
                 // `elements` live until after the call).
                 unsafe {
                     subobject.as_mut_ptr().cast::<u8>().add(8).cast::<D3D12_INPUT_LAYOUT_DESC>().write_unaligned(layout);
-                    graphics.read(*kind, subobject.as_ptr().cast());
+                    graphics.read(kind, subobject.as_ptr().cast());
                 }
                 drop(names);
             } else {
@@ -390,10 +433,10 @@ impl Listed {
                 // zeros.
                 let mut subobject = [0u8; 4 + 336];
                 subobject[..4].copy_from_slice(&kind.to_le_bytes());
-                let len = data.len().min(336);
-                subobject[4..4 + len].copy_from_slice(&data[..len]);
+                let copy_len = data.len().min(336);
+                subobject[4..4 + copy_len].copy_from_slice(&data[..copy_len]);
                 // SAFETY: a whole subobject of any type the state reads.
-                unsafe { graphics.read(*kind, subobject.as_ptr()) };
+                unsafe { graphics.read(kind, subobject.as_ptr()) };
             }
         }
         Some(graphics)
@@ -457,21 +500,23 @@ impl<'a> Reader<'a> {
 /// One record's body.
 fn listed(body: &[u8]) -> Option<Listed> {
     let mut at = Reader(body);
-    let mut shaders = Vec::new();
-    for _ in 0..at.u8()? {
+    let count = usize::from(at.u8()?);
+    let mut shaders = Vec::with_capacity(count);
+    for _ in 0..count {
         let stage = *STAGES.get(usize::from(at.u8()?))?;
         shaders.push((stage, format!("{:016x}", at.u64()?)));
     }
     let state = match at.u8()? {
         0 => None,
         _ => {
-            let mut state = Vec::new();
+            let raw = at.0;
+            // Validate every subobject is complete before accepting the record.
             while !at.0.is_empty() {
-                let kind = at.u32()?;
+                let _kind = at.u32()?;
                 let len = at.u32()? as usize;
-                state.push((kind, at.bytes(len)?.to_vec()));
+                let _ = at.bytes(len)?;
             }
-            Some(state)
+            Some(raw.to_vec())
         }
     };
     Some(Listed { shaders, state })

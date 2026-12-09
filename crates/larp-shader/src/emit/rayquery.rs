@@ -32,6 +32,18 @@ use super::super::sites::{self, Kind, Meaning, RTAS_VIEWS, SLOT_RT_COUNTS, SLOT_
 use super::{Attr, Bin, Cast, Inst, Lower, Reg, Term, V, Why, pred};
 use crate::native::RootType;
 
+/// `RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES` (`0x200`): all BLASes built by
+/// `larp-gpu::rt` contain triangle geometry only (no procedural AABBs), so
+/// setting this static flag lets the GPU driver/RT cores take the hardware
+/// triangle-only traversal fast path (#1043).
+const RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES: u32 = 0x200;
+
+/// Combines a site's console ray flags with `RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES`.
+#[inline]
+const fn effective_ray_flags(site_flags: u32) -> u32 {
+    site_flags | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES
+}
+
 /// What [`Lower::ray_query`] gives.
 struct Traced {
     /// Whether it hit (false in lanes it does not run).
@@ -121,7 +133,7 @@ impl<'a> Lower<'a> {
         let (trace, walk, done, join) =
             (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
         self.s.m.terminate(c, Term::CondBr(valid, trace, join));
-        let flags = self.s.m.i32(site.flags);
+        let flags = self.s.m.i32(effective_ray_flags(site.flags));
         let rq = self.s.op(trace, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
         let mask = self.s.m.i32(site.mask);
         let mut args = vec![rq, handle, flags, mask];
@@ -227,7 +239,7 @@ impl<'a> Lower<'a> {
         let Ray { handle, tmax, origin, direction, tmin, ray } = self.site_ray(inst, s, site)?;
         let (i32t, void) = (self.s.t.i32, self.s.t.void);
         let c = self.cur;
-        let flags = self.s.m.i32(site.flags);
+        let flags = self.s.m.i32(effective_ray_flags(site.flags));
         let rq = self.s.op(c, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
         let valid = self.ray_valid(tmin, tmax, origin, direction);
         let traced = match guard {
@@ -527,5 +539,30 @@ impl<'a> Lower<'a> {
         }
         self.s.m.terminate(store, Term::Br(join));
         self.cur = join;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, effective_ray_flags};
+    use crate::emit::sites;
+
+    #[test]
+    fn ray_query_flags_set_skip_procedural_for_all_sites_without_clobbering() {
+        const RAY_FLAG_SKIP_TRIANGLES: u32 = 0x100;
+        let count = sites::sites_listed();
+        assert!(count > 0, "expected listed ray-query sites");
+        for n in 0..count {
+            let s = sites::site(n as u32).expect("listed site");
+            assert_eq!(
+                s.flags & RAY_FLAG_SKIP_TRIANGLES,
+                0,
+                "site {n} unexpectedly skips triangles: {:#x}",
+                s.flags
+            );
+            let eff = effective_ray_flags(s.flags);
+            assert_ne!(eff & RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 0);
+            assert_eq!(eff & !RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, s.flags & !RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES);
+        }
     }
 }

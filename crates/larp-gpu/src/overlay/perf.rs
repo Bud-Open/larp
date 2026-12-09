@@ -47,13 +47,21 @@ pub fn toggle() {
     }
 }
 
+/// Cycles the performance panel's display scale live (`Shift+F9`):
+/// `0.75x -> 1.5x -> 2.0x -> 2.5x`. Does not toggle panel visibility.
+pub fn cycle_scale() {
+    super::cycle_corner_scale();
+}
+
 /// Swap chain presents so far, on either path (the title's frames, and
 /// frame generation's own with them).
 static PRESENTS: AtomicU64 = AtomicU64::new(0);
 
-/// A swap chain present was made.
-pub(crate) fn presented() {
-    PRESENTS.fetch_add(1, Ordering::Relaxed);
+/// `count` swap chain frames were presented (1 for plain/NGX/FSR/MVFG
+/// presents; `shown_per_frame()` for Streamline DLSS-G where a single
+/// `Present()` outputs multiple real + generated frames).
+pub(crate) fn presented_n(count: u32) {
+    PRESENTS.fetch_add(u64::from(count.max(1)), Ordering::Relaxed);
 }
 
 /// The frame line's figures of its last second, as f32 bits (NaN before
@@ -96,6 +104,7 @@ mod sampler {
     const PRESENT_SAMPLES: usize = 5;
 
     /// What the panel is made from, kept while it shows.
+    #[derive(Clone)]
     pub(super) struct Sampler {
         /// The [`TOGGLES`] it was started at: shown again, it starts anew.
         toggles: u32,
@@ -161,6 +170,25 @@ mod sampler {
         s.presents.push_back((now, PRESENTS.load(Ordering::Relaxed)));
         if s.presents.len() > PRESENT_SAMPLES {
             s.presents.pop_front();
+        }
+        if super::super::off_present_enabled() {
+            // Build the panel (including RAM/VRAM queries) on the overlay's
+            // own thread from a snapshot; publish only if the panel session
+            // is still active so hiding with F9 cannot be undone by a stale job.
+            let figures = s.clone();
+            drop(held);
+            super::super::off_present(move || {
+                let panel = figures.panel();
+                // Keep `SAMPLER` locked across the active check and
+                // `show_in_corner` (matching `toggle()`'s `SAMPLER -> CHANGING`
+                // order) so an F9 hide cannot be undone by a concurrent publish.
+                let held = lock();
+                let t = TOGGLES.load(Ordering::Acquire);
+                if t % 2 != 0 && held.as_ref().is_some_and(|s| s.toggles == figures.toggles) {
+                    super::super::show_in_corner(panel);
+                }
+            });
+            return;
         }
         super::super::show_in_corner(s.panel());
     }
@@ -286,10 +314,11 @@ mod sampler {
         fn panel(&self) -> Panel {
             // The title's frames: the last second's rate, large, and its
             // frame time; after the rate, in brackets, what the swap chain
-            // was given while frame generation runs.
-            let each = crate::dlssfg::generated_each();
+            // was given while frame generation runs (either NGX/FSR/MVFG via
+            // `dlssfg` or Streamline DLSS-G via `slfg`).
+            let fg_active = crate::dlssfg::generated_each() > 0 || crate::slfg::shown_per_frame() > 1;
             let shown = match (self.presents.front(), self.presents.back()) {
-                (Some(&(t0, c0)), Some(&(t1, c1))) if each > 0 && t1 > t0 => {
+                (Some(&(t0, c0)), Some(&(t1, c1))) if fg_active && t1 > t0 => {
                     Some((c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64())
                 }
                 _ => None,

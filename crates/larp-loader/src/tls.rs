@@ -148,6 +148,11 @@ fn thunks(block: *mut u8, index: u32) -> Result<usize> {
             std::io::Error::last_os_error()
         );
     }
+    // The block now contains executable code; flush it before the first call.
+    // SAFETY: `block` is our executable allocation of one page.
+    unsafe {
+        FlushInstructionCache(GetCurrentProcess(), block as _, 4096);
+    }
     Ok(block as usize)
 }
 

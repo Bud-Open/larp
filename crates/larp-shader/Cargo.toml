@@ -22,6 +22,17 @@ windows = { workspace = true, optional = true, features = [
     "Win32_Graphics_Dxgi_Common",
 ] }
 
+# The tests that run translations on the host GPU (`emit::buffer_tests`),
+# through `emit::host`.
+[target.'cfg(windows)'.dev-dependencies]
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+] }
+
 [features]
 # Host D3D12 pipeline checks (`emit::host`).
 host = ["dep:windows"]

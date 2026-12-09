@@ -329,6 +329,67 @@ fn load_config() -> &'static Bindings {
     })
 }
 
+/// The keys mouse & keyboard binds to each gamepad control (`controls.ini`,
+/// or the defaults), first choice first: what the key-cap prompts show
+/// (`larp_game::prompts::use_bound_keys`). The right stick's directions are
+/// the mouse and are left out, so their prompts keep the stick's picture.
+pub fn bound_keys() -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
+    bound_keys_of(load_config())
+}
+
+fn bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
+    use larp_core::pad::PadControl as C;
+    // Virtual keys of the mouse buttons, as `prompts::key_label` names them.
+    const VK_LBUTTON: u8 = 0x01;
+    const VK_RBUTTON: u8 = 0x02;
+    const VK_MBUTTON: u8 = 0x04;
+    const VK_XBUTTON1: u8 = 0x05;
+    const VK_XBUTTON2: u8 = 0x06;
+
+    // In the order `load_config` binds them, which puts a control's named
+    // action (sprint, enter_vehicle, interact, ...) before its extra keys.
+    let keys = |bit: u32| -> Vec<u8> {
+        let mut found: Vec<u8> = Vec::new();
+        for &(vk, bound) in &cfg.buttons {
+            if bound == bit && !found.contains(&vk) {
+                found.push(vk);
+            }
+        }
+        found
+    };
+    let then = |mut first: Vec<u8>, more: &[u8]| -> Vec<u8> {
+        for &vk in more {
+            if !first.contains(&vk) {
+                first.push(vk);
+            }
+        }
+        first
+    };
+    vec![
+        (C::Menu, keys(MENU)),
+        (C::View, keys(VIEW)),
+        (C::A, keys(A)),
+        (C::B, keys(B)),
+        (C::X, keys(X)),
+        (C::Y, keys(Y)),
+        (C::Up, keys(UP)),
+        (C::Down, keys(DOWN)),
+        (C::Left, keys(LEFT)),
+        (C::Right, keys(RIGHT)),
+        (C::LeftShoulder, then(keys(LEFT_SHOULDER), &[VK_XBUTTON1])),
+        (C::RightShoulder, then(keys(RIGHT_SHOULDER), &[VK_XBUTTON2])),
+        (C::LeftStick, keys(LEFT_STICK)),
+        (C::RightStick, then(keys(RIGHT_STICK), &[VK_MBUTTON])),
+        // The mouse buttons are the triggers first (`mnk_pad`): aim and shoot.
+        (C::LeftTrigger, then(vec![VK_RBUTTON], &[cfg.left_trigger_vk])),
+        (C::RightTrigger, then(vec![VK_LBUTTON], &[cfg.right_trigger_vk])),
+        (C::LeftStickUp, vec![cfg.move_up]),
+        (C::LeftStickDown, vec![cfg.move_down]),
+        (C::LeftStickLeft, vec![cfg.move_left]),
+        (C::LeftStickRight, vec![cfg.move_right]),
+    ]
+}
+
 pub fn mouse_captured() -> bool {
     CAPTURED.load(Ordering::Relaxed)
 }
@@ -453,6 +514,7 @@ pub fn handle_window_message(
     } else if MAP_RELEASED.load(Ordering::Relaxed)
         && matches!(message, wm::WM_MOUSEMOVE | wm::WM_INPUT)
         && !crate::settings::is_open()
+        && !larp_gpu::trainer::is_open()
     {
         MAP_RELEASED.store(false, Ordering::Relaxed);
         set_capture(hwnd, true);
@@ -535,8 +597,8 @@ pub fn handle_window_message(
             false
         }
         wm::WM_KEYDOWN => {
-            // Alt+M or F10 releases mouse capture cleanly
-            if wparam == 0x79 /* VK_F10 */ {
+            // F10 (settings menu) or F6 (trainer) releases mouse capture cleanly
+            if wparam == 0x79 /* VK_F10 */ || wparam == 0x75 /* VK_F6 */ {
                 set_capture(hwnd, false);
             }
             false
@@ -762,6 +824,75 @@ mod tests {
         assert!(!key_held(&keys, 0xA1), "explicit RSHIFT must not match VK_LSHIFT");
         assert!(key_held(&keys, 0x11), "generic CTRL must match VK_RCONTROL");
         assert!(key_held(&keys, 0x12), "generic ALT must match VK_LMENU");
+    }
+
+    fn default_bindings() -> Bindings {
+        Bindings {
+            buttons: vec![
+                (0x1B, MENU),
+                (b'V', VIEW),
+                (0x10, A),
+                (0x0D, A),
+                (0x20, X),
+                (b'R', B),
+                (0x08, B),
+                (b'F', Y),
+                (b'E', RIGHT),
+                (0x27, RIGHT),
+                (0x09, LEFT_SHOULDER),
+                (b'Q', RIGHT_SHOULDER),
+                (0x11, LEFT_STICK),
+                (b'C', RIGHT_STICK),
+            ],
+            left_trigger_vk: b'Z',
+            right_trigger_vk: b'X',
+            move_up: b'W',
+            move_down: b'S',
+            move_left: b'A',
+            move_right: b'D',
+        }
+    }
+
+    fn keys_of(
+        bound: &[(larp_core::pad::PadControl, Vec<u8>)],
+        control: larp_core::pad::PadControl,
+    ) -> Vec<u8> {
+        bound
+            .iter()
+            .find(|(c, _)| *c == control)
+            .map(|(_, keys)| keys.clone())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn prompts_get_the_keys_that_drive_each_control() {
+        use larp_core::pad::PadControl as C;
+        let bound = bound_keys_of(&default_bindings());
+        // Issue #62: the prompts named the stand-in pad's keys (Y, X, C, F, ...)
+        // while mouse & keyboard reads these.
+        assert_eq!(keys_of(&bound, C::Y), vec![b'F']);
+        assert_eq!(keys_of(&bound, C::X), vec![0x20]);
+        assert_eq!(keys_of(&bound, C::A), vec![0x10, 0x0D]);
+        assert_eq!(keys_of(&bound, C::Right), vec![b'E', 0x27]);
+        assert_eq!(keys_of(&bound, C::LeftStick), vec![0x11]);
+        assert_eq!(keys_of(&bound, C::RightStick), vec![b'C', 0x04]);
+        assert_eq!(keys_of(&bound, C::LeftShoulder), vec![0x09, 0x05]);
+        assert_eq!(keys_of(&bound, C::RightTrigger), vec![0x01, b'X']);
+        assert_eq!(keys_of(&bound, C::LeftTrigger), vec![0x02, b'Z']);
+        assert_eq!(keys_of(&bound, C::LeftStickUp), vec![b'W']);
+        // The mouse is the right stick: no keys, so its prompts stay a stick.
+        assert!(keys_of(&bound, C::RightStickUp).is_empty());
+    }
+
+    #[test]
+    fn a_key_bound_twice_to_one_control_is_listed_once() {
+        use larp_core::pad::PadControl as C;
+        let mut cfg = default_bindings();
+        cfg.buttons.push((b'F', Y));
+        cfg.right_trigger_vk = 0x01;
+        let bound = bound_keys_of(&cfg);
+        assert_eq!(keys_of(&bound, C::Y), vec![b'F']);
+        assert_eq!(keys_of(&bound, C::RightTrigger), vec![0x01]);
     }
 
     #[test]

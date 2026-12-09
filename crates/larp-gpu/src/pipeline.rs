@@ -64,6 +64,9 @@ pub(crate) struct Shader {
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
+    /// True while a thread is actively translating this shader inside `OnceLock::get_or_init`.
+    /// Workers peek this to avoid piling up on the same `OnceLock` when other pipelines can run.
+    translating: std::sync::atomic::AtomicBool,
 }
 
 impl std::fmt::Debug for Shader {
@@ -112,6 +115,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 container: bytes.to_vec(),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
+                translating: std::sync::atomic::AtomicBool::new(false),
             })
         })
         .clone()
@@ -138,11 +142,22 @@ pub(crate) struct Translated {
 }
 
 impl Shader {
+    /// Whether another thread is actively translating this shader right now.
+    pub(crate) fn is_translating(&self) -> bool {
+        self.translating.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Size of the console shader container in bytes (used for LPT compute scheduling).
+    pub(crate) fn container_len(&self) -> usize {
+        self.container.len()
+    }
+
     /// The translation, made on first use; a shader that does not
     /// translate is logged once.
     pub(crate) fn translated(&self) -> Option<&Translated> {
         timed(
             &self.translated,
+            &self.translating,
             || {
                 let zone = larp_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
                 let mut done = translate(&self.container, false);
@@ -265,6 +280,7 @@ impl Shader {
     pub(crate) fn quad_translated(&self) -> Option<&Translated> {
         timed(
             &self.quad,
+            &self.translating,
             || {
                 if self.stage != "pixel" || self.translated()?.replaced {
                     if self.stage == "pixel" {
@@ -317,14 +333,26 @@ pub(crate) static TRANSLATION_NS: [std::sync::atomic::AtomicU64; 2] =
 
 /// `cell`'s translation, made by `init` on first use, its time counted in
 /// [`TRANSLATION_NS`] unless it was there already.
-fn timed(cell: &OnceLock<Option<Translated>>, init: impl FnOnce() -> Option<Translated>) -> Option<&Translated> {
+fn timed<'a>(
+    cell: &'a OnceLock<Option<Translated>>,
+    translating: &std::sync::atomic::AtomicBool,
+    init: impl FnOnce() -> Option<Translated>,
+) -> Option<&'a Translated> {
     if let Some(t) = cell.get() {
         return t.as_ref();
+    }
+    struct Active<'a>(&'a std::sync::atomic::AtomicBool);
+    impl Drop for Active<'_> {
+        fn drop(&mut self) {
+            self.0.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
     }
     let began = std::time::Instant::now();
     let mut made_here = false;
     let t = cell.get_or_init(|| {
         made_here = true;
+        translating.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _active = Active(translating);
         init()
     });
     let ns = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
@@ -380,6 +408,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         container: Vec::new(),
         translated,
         quad: OnceLock::new(),
+        translating: std::sync::atomic::AtomicBool::new(false),
     }))
 }
 
@@ -418,9 +447,21 @@ fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> 
 /// [`Translated`] of `host` and the console programs of its container.
 fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::NativeProgram>) -> Translated {
     use larp_shader::HwStage;
-    let stores = programs.is_empty() || programs.iter().any(stores);
-    let stores_by_address = programs.is_empty() || programs.iter().any(stores_by_address);
-    let stores_images = programs.is_empty() || programs.iter().any(stores_images);
+    let (stores, stores_by_address, stores_images) = if programs.is_empty() {
+        (true, true, true)
+    } else {
+        let (mut buf, mut addr, mut img) = (false, false, false);
+        for program in &programs {
+            let (b, a, i) = store_flags(program);
+            buf |= b;
+            addr |= a;
+            img |= i;
+            if buf && addr && img {
+                break;
+            }
+        }
+        (buf, addr, img)
+    };
     let threads = programs.iter().find_map(|p| match p.io {
         larp_shader::native::StageIo::Cs(cs) => Some(cs.threads),
         _ => None,
@@ -463,67 +504,58 @@ pub(crate) fn is_builder(this: This) -> bool {
     !this.is_null() && pipeline(this).builder
 }
 
-/// Whether a console program can store to buffer memory: it has a buffer,
-/// typed-buffer, scalar-memory, flat or global store or atomic, or code
-/// that is not all known (an instruction of those kinds outside our table,
-/// an indirect jump, code that does not decode). Stores to textures
-/// (image instructions) and to the program's own scratch memory do not
-/// count: neither reaches a buffer's host copy. After upstream #413,
-/// which leaves scalar-memory stores out and counts image stores.
-fn stores(program: &larp_shader::NativeProgram) -> bool {
+/// Computes `(stores, stores_by_address, stores_images)` in a single GFX10 decode pass:
+/// - `stores`: buffer, typed-buffer, scalar-memory, flat or global store/atomic (excluding
+///   scratch), or unknown/indirect jump/undecodable code.
+/// - `stores_by_address`: flat, global or scalar-memory store/atomic (excluding scratch), or
+///   unknown/indirect jump/undecodable code.
+/// - `stores_images`: image store or atomic, or undecodable code.
+fn store_flags(program: &larp_shader::NativeProgram) -> (bool, bool, bool) {
     use larp_shader::gfx10::{Encoding, decode};
     let Ok(code) = decode(&program.code) else {
-        return true;
+        return (true, true, true);
     };
-    code.iter().any(|i| {
+    let (mut buf, mut addr, mut img) = (false, false, false);
+    for i in &code {
         let name = i.name();
         match i.encoding {
-            Encoding::Mubuf
-            | Encoding::Mtbuf
-            | Encoding::Smem
-            | Encoding::Flat
-            | Encoding::Global => name.is_none_or(|n| {
-                (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
-            }),
-            Encoding::Sop1 => name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")),
-            _ => false,
-        }
-    })
-}
-
-/// Whether a console program can store to a texture through unordered
-/// access: an image store or atomic, or code that does not decode. With
-/// [`stores`] these are all of a program's unordered-access writes.
-fn stores_images(program: &larp_shader::NativeProgram) -> bool {
-    use larp_shader::gfx10::{Encoding, decode};
-    let Ok(code) = decode(&program.code) else {
-        return true;
-    };
-    code.iter().any(|i| {
-        matches!(i.encoding, Encoding::Mimg) && i.name().is_none_or(|n| n.contains("store") || n.contains("atomic"))
-    })
-}
-
-/// Whether a console program can store through a raw address (title
-/// memory by address, `memory.rs`): a flat, global or scalar-memory store
-/// or atomic, or code that is not all known. A program that reads by
-/// address and stores only through its views writes no copy of title
-/// memory by address.
-fn stores_by_address(program: &larp_shader::NativeProgram) -> bool {
-    use larp_shader::gfx10::{Encoding, decode};
-    let Ok(code) = decode(&program.code) else {
-        return true;
-    };
-    code.iter().any(|i| {
-        let name = i.name();
-        match i.encoding {
-            Encoding::Smem | Encoding::Flat | Encoding::Global => {
-                name.is_none_or(|n| (n.contains("store") || n.contains("atomic")) && !n.contains("scratch"))
+            Encoding::Mubuf | Encoding::Mtbuf => {
+                if !buf
+                    && name.is_none_or(|n| {
+                        (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
+                    })
+                {
+                    buf = true;
+                }
             }
-            Encoding::Sop1 => name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")),
-            _ => false,
+            Encoding::Smem | Encoding::Flat | Encoding::Global => {
+                if (!buf || !addr)
+                    && name.is_none_or(|n| {
+                        (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
+                    })
+                {
+                    buf = true;
+                    addr = true;
+                }
+            }
+            Encoding::Sop1 => {
+                if (!buf || !addr) && name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")) {
+                    buf = true;
+                    addr = true;
+                }
+            }
+            Encoding::Mimg => {
+                if !img && name.is_none_or(|n| n.contains("store") || n.contains("atomic")) {
+                    img = true;
+                }
+            }
+            _ => {}
         }
-    })
+        if buf && addr && img {
+            break;
+        }
+    }
+    (buf, addr, img)
 }
 
 #[repr(C)]
@@ -911,6 +943,7 @@ mod blobs;
 mod created;
 pub(crate) mod host;
 mod make;
+mod used;
 
 /// Has the blobs' writer append to the lists of the title's creations
 /// (`blobs::save_soon`); called by the host's sweep.
@@ -953,6 +986,12 @@ pub fn holding_input() -> bool {
 /// (`make::wait_until_all_made`).
 pub fn wait_until_all_made() {
     make::wait_until_all_made();
+}
+
+/// Tracks consecutive steady-world frames (`>= 500` draws) for async
+/// non-lasting graphics PSO compilation (`make::note_present`).
+pub(crate) fn note_present(frame_draws: u64) {
+    make::note_present(frame_draws);
 }
 
 /// Before the host device is made (`blobs::prepare_host`).

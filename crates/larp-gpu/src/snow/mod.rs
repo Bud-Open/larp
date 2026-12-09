@@ -1891,11 +1891,23 @@ impl SnowController {
         }
         if depth_idx > 0 && self.verified.snow_ground {
             let mgr = self.read_img_u64(RVA_FALLEN_SNOW_MGR).unwrap_or(0) as usize;
-            if is_valid_user_range(mgr, FALLEN_SNOW_STRUCT_LEN) {
+            let white_arr = self.read_img_u64(RVA_WHITE_TEX2DARRAY).unwrap_or(0);
+            if is_valid_user_range(mgr, FALLEN_SNOW_STRUCT_LEN)
+                && is_valid_user_range(white_arr as usize, 0x70)
+            {
+                let cb_2a8 = read_u64(mgr + FALLEN_SNOW_CB_2A8).unwrap_or(0);
+                let cb_drift = is_valid_user_range(cb_2a8 as usize, 0x30)
+                    && read_u64(mgr + FALLEN_SNOW_CB_2B0) != Some(cb_2a8);
                 if read_u32(mgr + FALLEN_SNOW_MODE) != Some(3)
+                    || read_u8(mgr + FALLEN_SNOW_ENABLED) != Some(1)
+                    || read_u64(mgr + FALLEN_SNOW_FALLBACK_ARR) != Some(white_arr)
+                    || cb_drift
                     || read_u8(mgr + FALLEN_SNOW_PASS4_FLAG) != Some(1)
                     || read_u8(mgr + FALLEN_SNOW_TEMP_BYPASS) != Some(1)
+                    || read_u8(mgr + FALLEN_SNOW_DEBUG_WHITE) != Some(0)
                     || read_u16(mgr + FALLEN_SNOW_SLICE_CAP_0) != Some(0)
+                    || read_u16(mgr + FALLEN_SNOW_SLICE_CAP_1) != Some(0)
+                    || read_u16(mgr + FALLEN_SNOW_SLICE_CAP_2) != Some(0)
                     || read_f32(mgr + FALLEN_SNOW_RADIUS_CUR)
                         .is_none_or(|r| (r - FALLEN_SNOW_SLICE0_RADIUS).abs() > 1.0)
                 {
@@ -2156,6 +2168,21 @@ mod tests {
         assert_eq!(mats[0], 0x0f);
         assert!((read_f32(prof0.as_ptr() as usize + SNOW_TRACKS_PROF_DEPTH_OFF).unwrap() - 3.20).abs() < 1e-4);
         assert!((read_f32(prof_obj.as_ptr() as usize + 0x44).unwrap() - 4.80).abs() < 1e-4);
+
+        // Simulate late CB_2A8 allocation or engine drift overwriting ENABLED / FALLBACK_ARR / CB_2B0.
+        assert!(write_u8(fallen_mgr.as_ptr() as usize + FALLEN_SNOW_ENABLED, 0));
+        assert!(write_u64(fallen_mgr.as_ptr() as usize + FALLEN_SNOW_FALLBACK_ARR, 0));
+        assert!(write_u64(fallen_mgr.as_ptr() as usize + FALLEN_SNOW_CB_2B0, 0));
+        ctrl.tick();
+        assert_eq!(read_u8(fallen_mgr.as_ptr() as usize + FALLEN_SNOW_ENABLED), Some(1));
+        assert_eq!(
+            read_u64(fallen_mgr.as_ptr() as usize + FALLEN_SNOW_FALLBACK_ARR),
+            Some(white_tex.as_ptr() as u64)
+        );
+        assert_eq!(
+            read_u64(fallen_mgr.as_ptr() as usize + FALLEN_SNOW_CB_2B0),
+            Some(cb_2a8.as_ptr() as u64)
+        );
 
         ctrl.set_preset(SnowPreset::Off);
         assert!(ctrl.apply(false));

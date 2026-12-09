@@ -323,10 +323,13 @@ impl SnowTrailTracker {
         if !self.dirty {
             return false;
         }
-        self.dirty = false;
-        self.seq = self.seq.wrapping_add(1);
+        let next_seq = self.seq.wrapping_add(1);
         let packed = self.pack_dwords(player_xyz, actor_mode);
-        publish_dwords(&packed);
+        if !publish_dwords(&packed) {
+            return false;
+        }
+        self.dirty = false;
+        self.seq = next_seq;
         true
     }
 
@@ -487,7 +490,7 @@ fn ensure_gpu_buf() -> Option<&'static GpuBuf> {
         .as_ref()
 }
 
-fn publish_dwords(dwords: &[u32; SNOW_TRAIL_DWORDS]) {
+fn publish_dwords(dwords: &[u32; SNOW_TRAIL_DWORDS]) -> bool {
     let mut state = RING_STATE.lock().unwrap_or_else(|e| e.into_inner());
     state.latest = *dwords;
     let cur_frame = crate::frame::current();
@@ -507,8 +510,8 @@ fn publish_dwords(dwords: &[u32; SNOW_TRAIL_DWORDS]) {
     }
     let Some(next_slot) = chosen else {
         // All 8 slots were published within the last 3 frames (e.g. burst toggles in one frame);
-        // keep `state.latest` queued without overwriting any potentially live GPU slot.
-        return;
+        // keep `state.latest` queued and leave caller dirty so the next frame retries cleanly.
+        return false;
     };
     state.active_slot = next_slot;
     state.slot_used_frame[next_slot] = Some(cur_frame);
@@ -519,6 +522,7 @@ fn publish_dwords(dwords: &[u32; SNOW_TRAIL_DWORDS]) {
             write_ring_slot(gpu.data as *mut u8, next_slot, &state.latest);
         }
     }
+    true
 }
 
 /// Binds the 36 KiB read-only raw ring buffer SRV into `heap` at fixed slot `first_dynamic + 2`.

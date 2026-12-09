@@ -1,4 +1,10 @@
-# LarpCity (`larp`)
+# LarpCity (`larp`) — Standalone Snow & Blizzard Branch (`feat/snow-and-blizzard`)
+
+> [!WARNING]
+> **Experimental / WIP Snow Mod & Linux-Only Testing Notice / 下雪系统未完善与仅 Linux 实测说明**
+> - **Work-in-Progress / 目前下雪系统还未完善**：This standalone branch adds an opt-in, decoupled Snow, Ground Accumulation & Hurricane Blizzard patch on top of upstream `main`. It is still an **experimental preview** (rigid paved roads currently use flat G-Buffer snow shading + POM footprints and cannot yet physically raise road snow geometry to submerge character legs or vehicle tires).
+> - **Linux-Only Tested / 仅在 Linux 环境下实测**：Built and tested **only on Linux** (Wayland / Proton + vkd3d-proton + NVIDIA RTX 5090). Native Windows and AMD GPUs are **untested**.
+> - **Guides / 说明文档**：[**中文使用说明 (`SNOW_MOD.zh-CN.md`)**](SNOW_MOD.zh-CN.md) | [**English Guide (`SNOW_MOD.md`)**](SNOW_MOD.md) | [**HLSL 编译指南 (`shaders/snow-enhanced/README.zh-CN.md`)**](shaders/snow-enhanced/README.zh-CN.md)
 
 [![CI](https://github.com/larpcity/larp/actions/workflows/ci.yml/badge.svg)](https://github.com/larpcity/larp/actions/workflows/ci.yml)
 [![Latest Release](https://img.shields.io/github/v/release/larpcity/larp?label=latest%20stable)](https://github.com/larpcity/larp/releases/latest)

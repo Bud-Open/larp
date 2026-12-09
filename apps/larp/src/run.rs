@@ -63,6 +63,7 @@ pub fn run(
     // physical memory: one run's memory map).
     drop(prepared);
     larp_hle::runtime::set_main_image(image.base());
+    larp_gpu::snow::register_title(image.base(), image.info().size_of_image as usize, hash.as_str());
     larp_hle::runtime::set_image_path(image.base(), exe);
     larp_hle::modules::kernel::set_title_args(exe, title_args);
     println!(

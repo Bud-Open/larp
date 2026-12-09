@@ -36,11 +36,14 @@ Built cleanly on top of upstream `larpcity/larp` `main` (`b82c6f8a`) with **zero
 | `LARP_SNOW_TRACKS` | `off`, `light`, `standard`, `deep` | `standard` |
 | `LARP_SNOW_HOTKEYS` | `1` (enabled) / `0` (disabled) | `1` |
 
-### Optional In-Game Hotkeys (Foreground Window Only; `F11` Unused by Upstream `larp`)
+### In-Game Snow & Blizzard Panel (`F11` — No Modifier Combos Needed)
 
-- **`F11`**: Cycle preset (`off -> light -> medium -> heavy -> deep -> blizzard -> ground_only -> fall_only -> off`)
-- **`Shift + F11`**: Cycle road footprint / tire-rut depth (`off -> light -> standard -> deep`)
-- **`Ctrl + F11`**: Instant **Off** & exact vanilla memory restore (`0.00 ms` deferred `CFallenSnow` pass)
+Press **`F11`** in-game to open or close the lightweight floating **Snow & Blizzard Panel** in the top-right corner (automatically yields & closes if the `F10` settings menu opens, and swallows arrow/`Enter`/`Esc` keys until released so closing never triggers the game pause menu):
+
+- **`↑ / ↓`**: Move selection across the 5 rows (`Preset`, `Snowfall`, `Depth`, `Tracks`, `Reset Off`)
+- **`← / →`** or **`Enter`**: Adjust values live in real time — pick a 1-click preset or freely mix any snowfall tier (`Off / Light / Medium / Heavy / Blizzard`) with any ground snow depth (`Off / 5cm / 12cm / 22cm / 50cm`)
+- **`Enter` on `Reset Off`**: Instant disable & exact vanilla restore (weather, wetness, `CFallenSnow`, `CSnowTracks`)
+- **`Esc`** or **`F11`**: Close the panel (your chosen snow stays active; `0.00 ms` overlay draw cost while closed)
 
 ---
 

@@ -1,6 +1,7 @@
-//! Standalone opt-in Snow, Ground Accumulation, Footprints & Blizzard controller.
+//! Standalone opt-in Snow, Ground Accumulation, Footprints & Blizzard controller
+//! with a lightweight top-right interactive overlay panel (`F11`).
 //!
-//! Completely decoupled from any trainer/overlay UI or native-call bridge.
+//! Completely decoupled from any trainer UI or native-call bridge.
 //!
 //! # Experimental / Work-in-Progress Status
 //! This snow and blizzard system is still **incomplete (WIP)**:
@@ -16,17 +17,16 @@
 //! - Strictly gated by BOTH the retail title build hash (`RETAIL_BUILD_HASH`) AND per-subsystem
 //!   AOB signature checks, with image-size bounds checks plus `VirtualQuery` / `Read/WriteProcessMemory`
 //!   page guards.
-//! - Zero title-memory writes while `preset == Off` (default). Deferred `CFallenSnow` Pass 4 is not
-//!   dispatched when `Off` (`0.00 ms`); if the optional `76cf21306691cd0c` replacement is installed,
-//!   it performs one uniform header read and early-outs when `snowFall <= 0.01`.
+//! - Zero title-memory writes while snow is off (default). Deferred `CFallenSnow` Pass 4 is not
+//!   dispatched when off (`0.00 ms`); if the optional `76cf21306691cd0c` replacement is installed,
+//!   it performs two dependent `Load4` ring-header reads and skips all snowfall shading when off.
+//! - In-game panel (when `LARP_SNOW_HOTKEYS != 0`, default `1`):
+//!   - `F11`: open / close the top-right Snow & Blizzard Panel
+//!   - `Up / Down`: move row; `Left / Right` or `Enter`: adjust live; `Esc` / `F11`: close panel
 //! - Startup env vars:
 //!   - `LARP_SNOW_PRESET=off|light|medium|heavy|deep|blizzard|ground_only|fall_only`
 //!   - `LARP_SNOW_TRACKS=off|light|standard|deep` (default `standard`)
 //!   - `LARP_SNOW_HOTKEYS=1|0` (default `1`)
-//! - Optional foreground-only hotkeys (when `LARP_SNOW_HOTKEYS != 0`; `F11` is unused by upstream `larp`):
-//!   - `F11`: cycle snow/blizzard preset
-//!   - `Shift+F11`: cycle footprint/tire-rut carving strength
-//!   - `Ctrl+F11`: instant off & exact vanilla memory restore
 
 pub(crate) mod trail;
 
@@ -35,17 +35,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_CONTROL, VK_F11, VK_SHIFT,
-};
-use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 use windows_sys::Win32::System::Diagnostics::Debug::{ReadProcessMemory, WriteProcessMemory};
 use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
     PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE,
     PAGE_WRITECOPY, VirtualQuery,
 };
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId};
+use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+use crate::overlay::{Band, Panel, Row, Span, Tone};
 
 use self::trail::SnowTrailTracker;
 
@@ -255,17 +253,24 @@ const AOB_ECS_COMP_47: AobSite = AobSite {
 // ----------------------------------------------------------------------------
 
 /// Falling snow tiers (`0 = off`, `1 = light`, `2 = medium`, `3 = heavy`, `4 = blizzard`).
-/// Tuple: `(rain_global_ovr, snow_emitter_ovr, snow_ovr, shader_fall, is_blizzard)`.
-const SNOW_FALL_TIERS: [(f32, f32, f32, f32, bool); 5] = [
-    (-1.0, -1.0, -1.0, 0.00, false),
-    (0.00, -1.0, 0.35, 0.40, false),
-    (0.00, -1.0, 0.70, 0.78, false),
-    (0.00, -1.0, 1.00, 1.25, false),
-    (0.00, -1.0, 1.00, 1.95, true),
+/// Tuple: `(rain_global_ovr, snow_emitter_ovr, snow_ovr, shader_fall, is_blizzard, ui_label)`.
+const SNOW_FALL_TIERS: [(f32, f32, f32, f32, bool, &str); 5] = [
+    (-1.0, -1.0, -1.0, 0.00, false, "关 Off"),
+    (0.00, -1.0, 0.35, 0.40, false, "小雪 Light"),
+    (0.00, -1.0, 0.70, 0.78, false, "中雪 Medium"),
+    (0.00, -1.0, 1.00, 1.25, false, "大雪 Heavy"),
+    (0.00, -1.0, 1.00, 1.95, true, "暴风雪 Blizzard"),
 ];
 
 /// Ground snow thickness tiers (`0 = off`, `1 = 5cm`, `2 = 12cm`, `3 = 22cm`, `4 = 50cm`).
-const SNOW_DEPTH_TIERS: [f32; 5] = [0.0, 0.50, 1.20, 2.20, 5.00];
+/// Tuple: `(shader_depth, ui_label)`.
+const SNOW_DEPTH_TIERS: [(f32, &str); 5] = [
+    (0.0, "关 Off"),
+    (0.50, "浅雪 5cm"),
+    (1.20, "中雪 12cm"),
+    (2.20, "厚雪 22cm"),
+    (5.00, "暴雪 50cm"),
+];
 
 /// Road & surface POM footprint + tire-rut carving strength tiers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -287,12 +292,12 @@ impl TrackPreset {
         }
     }
 
-    fn next(self) -> Self {
-        match self {
-            Self::Off => Self::Light,
-            Self::Light => Self::Standard,
-            Self::Standard => Self::Deep,
-            Self::Deep => Self::Off,
+    fn step(self, dir: isize) -> Self {
+        match ((self as isize) + dir).rem_euclid(4) {
+            0 => Self::Off,
+            1 => Self::Light,
+            2 => Self::Standard,
+            _ => Self::Deep,
         }
     }
 
@@ -313,9 +318,18 @@ impl TrackPreset {
             Self::Deep => "deep",
         }
     }
+
+    fn ui_label(self) -> &'static str {
+        match self {
+            Self::Off => "关 Off",
+            Self::Light => "浅压 Light",
+            Self::Standard => "标准 Std",
+            Self::Deep => "深压 Deep",
+        }
+    }
 }
 
-/// Top-level snow & blizzard presets cycled by `F11` or set via `LARP_SNOW_PRESET`.
+/// Top-level quick presets selectable via `LARP_SNOW_PRESET` or Row 0 in the `F11` panel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SnowPreset {
     Off = 0,
@@ -327,6 +341,17 @@ pub enum SnowPreset {
     GroundOnly = 6,
     FallOnly = 7,
 }
+
+const ALL_PRESETS: [SnowPreset; 8] = [
+    SnowPreset::Off,
+    SnowPreset::Light,
+    SnowPreset::Medium,
+    SnowPreset::Heavy,
+    SnowPreset::Deep,
+    SnowPreset::Blizzard,
+    SnowPreset::GroundOnly,
+    SnowPreset::FallOnly,
+];
 
 impl SnowPreset {
     fn from_env(raw: &str) -> Option<Self> {
@@ -343,17 +368,12 @@ impl SnowPreset {
         }
     }
 
-    fn next(self) -> Self {
-        match self {
-            Self::Off => Self::Light,
-            Self::Light => Self::Medium,
-            Self::Medium => Self::Heavy,
-            Self::Heavy => Self::Deep,
-            Self::Deep => Self::Blizzard,
-            Self::Blizzard => Self::GroundOnly,
-            Self::GroundOnly => Self::FallOnly,
-            Self::FallOnly => Self::Off,
-        }
+    fn from_tiers(fall_idx: usize, depth_idx: usize) -> Option<Self> {
+        ALL_PRESETS.into_iter().find(|p| p.tiers() == (fall_idx, depth_idx))
+    }
+
+    fn step(self, dir: isize) -> Self {
+        ALL_PRESETS[((self as isize) + dir).rem_euclid(ALL_PRESETS.len() as isize) as usize]
     }
 
     fn tiers(self) -> (usize, usize) {
@@ -381,7 +401,28 @@ impl SnowPreset {
             Self::FallOnly => "fall_only (medium)",
         }
     }
+
+    fn ui_label(self) -> &'static str {
+        match self {
+            Self::Off => "关 Off",
+            Self::Light => "小雪 + 5cm",
+            Self::Medium => "中雪 + 12cm",
+            Self::Heavy => "大雪 + 22cm",
+            Self::Deep => "大雪 + 50cm",
+            Self::Blizzard => "暴风雪 + 50cm",
+            Self::GroundOnly => "仅积雪 50cm",
+            Self::FallOnly => "仅飘雪 (中雪)",
+        }
+    }
 }
+
+/// Interactive rows in the `F11` top-right Snow & Blizzard Panel.
+const PANEL_ROW_COUNT: usize = 5;
+const ROW_PRESET: usize = 0;
+const ROW_FALL: usize = 1;
+const ROW_DEPTH: usize = 2;
+const ROW_TRACKS: usize = 3;
+const ROW_RESET: usize = 4;
 
 /// Calibrated native `CSnowTracks` / `DeepSurface` 3D terrain vertex displacement parameters
 /// for deformable soft materials (sand, mud, dirt, grass). Byte-exact restored on disable.
@@ -806,20 +847,25 @@ struct SavedPrecipOverrides {
 }
 
 // ----------------------------------------------------------------------------
-// Standalone SnowController
+// Standalone SnowController + F11 Interactive Panel
 // ----------------------------------------------------------------------------
 
 struct SnowController {
     image: Option<(usize, usize)>,
     verified: VerifiedSubsystems,
-    preset: SnowPreset,
+    fall_idx: usize,
+    depth_idx: usize,
     tracks: TrackPreset,
     hotkeys_enabled: bool,
-    key_was_down: bool,
-    last_hotkey_poll: Instant,
+    panel_open: bool,
+    selected_row: usize,
+    prev_keys: u8,
+    swallow_until_release: u8,
+    was_focused: bool,
     last_retry: Instant,
     applied_once: bool,
     restore_pending: bool,
+    last_status: String,
     saved_fallen_snow: Option<SavedFallenSnow>,
     saved_snow_tracks: Option<SavedSnowTracks>,
     saved_blizzard_weather: Option<SavedWeather>,
@@ -833,6 +879,7 @@ impl SnowController {
             .ok()
             .and_then(|v| SnowPreset::from_env(&v))
             .unwrap_or(SnowPreset::Off);
+        let (fall_idx, depth_idx) = preset.tiers();
         let tracks = std::env::var("LARP_SNOW_TRACKS")
             .ok()
             .and_then(|v| TrackPreset::from_env(&v))
@@ -845,19 +892,46 @@ impl SnowController {
         Self {
             image: None,
             verified: VerifiedSubsystems::default(),
-            preset,
+            fall_idx,
+            depth_idx,
             tracks,
             hotkeys_enabled,
-            key_was_down: false,
-            last_hotkey_poll: now,
+            panel_open: false,
+            selected_row: ROW_PRESET,
+            prev_keys: 0,
+            swallow_until_release: 0,
+            was_focused: false,
             last_retry: now - Duration::from_secs(1),
             applied_once: false,
             restore_pending: false,
+            last_status: "已关闭 · 原版状态 (Off)".to_owned(),
             saved_fallen_snow: None,
             saved_snow_tracks: None,
             saved_blizzard_weather: None,
             saved_precip: None,
             trail: SnowTrailTracker::default(),
+        }
+    }
+
+    fn is_off(&self) -> bool {
+        self.fall_idx == 0 && self.depth_idx == 0
+    }
+
+    fn current_preset(&self) -> Option<SnowPreset> {
+        SnowPreset::from_tiers(self.fall_idx, self.depth_idx)
+    }
+
+    fn set_preset(&mut self, preset: SnowPreset) {
+        let (f, d) = preset.tiers();
+        self.fall_idx = f;
+        self.depth_idx = d;
+    }
+
+    fn summary_label(&self) -> String {
+        if let Some(p) = self.current_preset() {
+            p.name().to_owned()
+        } else {
+            format!("custom(fall={}, depth={})", self.fall_idx, self.depth_idx)
         }
     }
 
@@ -917,7 +991,7 @@ impl SnowController {
         };
         self.image = Some((base, image_size));
         tracing::info!(
-            preset = self.preset.name(),
+            preset = self.summary_label(),
             tracks = self.tracks.name(),
             hotkeys = self.hotkeys_enabled,
             falling = self.verified.snow_falling,
@@ -925,16 +999,273 @@ impl SnowController {
             deform = self.verified.snow_tracks,
             weather = self.verified.weather,
             coords = self.verified.coords,
-            "snow mod: armed (experimental/WIP; F11 cycle preset, Shift+F11 tracks, Ctrl+F11 off)"
+            "snow mod: armed (experimental/WIP; press F11 for Snow & Blizzard panel)"
         );
         self.update_fast_gate();
         true
     }
 
     fn update_fast_gate(&self) {
-        let need_tick = self.image.is_some()
-            && (self.hotkeys_enabled || self.preset != SnowPreset::Off || self.restore_pending);
+        let need_tick = self.image.is_some() && (!self.is_off() || self.restore_pending);
         SNOW_TICK_ACTIVE.store(need_tick, Ordering::Relaxed);
+    }
+
+    /// Builds the sleek top-right Snow & Blizzard interactive `overlay::Panel`.
+    fn build_panel(&self) -> Panel {
+        const COLS: u16 = 46;
+        let row_line = |idx: usize, label: &str, value: String, active_tone: Tone| -> Row {
+            let selected = self.selected_row == idx;
+            let prefix = if selected { "> " } else { "  " };
+            let left = format!("{prefix}{label}");
+            let val_w = larp_core::i18n::display_width(&value) as u16;
+            let val_col = COLS.saturating_sub(val_w);
+            Row {
+                band: if selected { Band::Selected } else { Band::Plain },
+                spans: vec![
+                    Span {
+                        column: 0,
+                        text: left,
+                        tone: if selected { Tone::Heading } else { Tone::Text },
+                    },
+                    Span {
+                        column: val_col,
+                        text: value,
+                        tone: if selected { Tone::Value } else { active_tone },
+                    },
+                ],
+            }
+        };
+
+        let preset_text = match self.current_preset() {
+            Some(p) => format!("< {} >", p.ui_label()),
+            None => "< 自定义 Custom >".to_owned(),
+        };
+        let fall_text = format!("< {} >", SNOW_FALL_TIERS[self.fall_idx].5);
+        let depth_text = format!("< {} >", SNOW_DEPTH_TIERS[self.depth_idx].1);
+        let track_text = format!("< {} >", self.tracks.ui_label());
+        let reset_text = "[ Enter 执行 ]".to_owned();
+
+        let status_tone = if self.is_off() { Tone::Dim } else { Tone::Now };
+        let rows = vec![
+            Row {
+                band: Band::Title,
+                spans: vec![
+                    Span {
+                        column: 0,
+                        text: "降雪与暴风雪  Snow & Blizzard".to_owned(),
+                        tone: Tone::Heading,
+                    },
+                    Span {
+                        column: COLS.saturating_sub(11),
+                        text: "[实验未完善]".to_owned(),
+                        tone: Tone::Later,
+                    },
+                ],
+            },
+            row_line(
+                ROW_PRESET,
+                "快捷预设 Preset",
+                preset_text,
+                if self.is_off() { Tone::Dim } else { Tone::Now },
+            ),
+            row_line(
+                ROW_FALL,
+                "空中飘雪 Snowfall",
+                fall_text,
+                if self.fall_idx > 0 { Tone::Value } else { Tone::Dim },
+            ),
+            row_line(
+                ROW_DEPTH,
+                "地面积雪 Depth",
+                depth_text,
+                if self.depth_idx > 0 { Tone::Value } else { Tone::Dim },
+            ),
+            row_line(
+                ROW_TRACKS,
+                "脚印车辙 Tracks",
+                track_text,
+                if self.tracks != TrackPreset::Off { Tone::Value } else { Tone::Dim },
+            ),
+            row_line(ROW_RESET, "一键关闭还原 Reset Off", reset_text, Tone::Text),
+            Row { band: Band::Rule, spans: vec![] },
+            Row {
+                band: Band::Plain,
+                spans: vec![Span {
+                    column: 0,
+                    text: format!("状态: {}", self.last_status),
+                    tone: status_tone,
+                }],
+            },
+            Row {
+                band: Band::Plain,
+                spans: vec![Span {
+                    column: 0,
+                    text: "↑↓选行  ←→调节  Enter确认  F11/Esc收起".to_owned(),
+                    tone: Tone::Dim,
+                }],
+            },
+        ];
+
+        Panel { columns: COLS, rows }.fit(COLS)
+    }
+
+    fn refresh_panel(&self) {
+        if self.panel_open {
+            crate::overlay::show_top_right(self.build_panel());
+        } else {
+            crate::overlay::hide_top_right();
+        }
+    }
+
+    /// Processes edge-triggered panel keys fed from `gameinput.rs`.
+    /// Returns `true` while panel navigation keys should be swallowed from the title
+    /// (including still-held closing keys until released).
+    #[allow(clippy::too_many_arguments)]
+    fn handle_keys(
+        &mut self,
+        focused: bool,
+        menu_blocked: bool,
+        f11: bool,
+        up: bool,
+        down: bool,
+        left: bool,
+        right: bool,
+        enter: bool,
+        esc: bool,
+    ) -> bool {
+        if !self.hotkeys_enabled || self.image.is_none() {
+            return false;
+        }
+        let mask: u8 = (u8::from(f11))
+            | (u8::from(up) << 1)
+            | (u8::from(down) << 2)
+            | (u8::from(left) << 3)
+            | (u8::from(right) << 4)
+            | (u8::from(enter) << 5)
+            | (u8::from(esc) << 6);
+
+        if !focused {
+            self.was_focused = false;
+            self.prev_keys = u8::MAX;
+            self.swallow_until_release = 0;
+            return self.panel_open;
+        }
+        if !self.was_focused {
+            // First focused poll after focus gain: sync held keys without synthesizing rising edges.
+            self.was_focused = true;
+            self.prev_keys = mask;
+            self.swallow_until_release &= mask;
+            return self.panel_open || self.swallow_until_release != 0;
+        }
+
+        // Clear released keys from the post-close swallow latch.
+        self.swallow_until_release &= mask;
+
+        if menu_blocked {
+            if self.panel_open {
+                self.panel_open = false;
+                self.refresh_panel();
+            }
+            self.prev_keys = mask;
+            return false;
+        }
+
+        let rising = mask & !self.prev_keys;
+        self.prev_keys = mask;
+
+        if (rising & 1) != 0 {
+            if self.panel_open {
+                self.panel_open = false;
+                // Swallow any nav keys still held when closing via F11 until they release.
+                self.swallow_until_release |= mask & !1;
+                self.refresh_panel();
+                return self.swallow_until_release != 0;
+            }
+            self.panel_open = true;
+            self.refresh_panel();
+            return true;
+        }
+        if !self.panel_open {
+            return self.swallow_until_release != 0;
+        }
+
+        let mut changed_ui = false;
+        let mut need_apply = false;
+        let mut tracks_changed = false;
+
+        if (rising & (1 << 6)) != 0 {
+            // Esc closes panel cleanly and keeps swallowing Esc/nav keys until released!
+            self.panel_open = false;
+            self.swallow_until_release |= mask & !1;
+            self.refresh_panel();
+            return true;
+        }
+        if (rising & (1 << 1)) != 0 {
+            self.selected_row = (self.selected_row + PANEL_ROW_COUNT - 1) % PANEL_ROW_COUNT;
+            changed_ui = true;
+        }
+        if (rising & (1 << 2)) != 0 {
+            self.selected_row = (self.selected_row + 1) % PANEL_ROW_COUNT;
+            changed_ui = true;
+        }
+
+        let step_dir: isize = if (rising & (1 << 3)) != 0 {
+            -1
+        } else if (rising & (1 << 4)) != 0 || ((rising & (1 << 5)) != 0 && self.selected_row != ROW_RESET)
+        {
+            1
+        } else {
+            0
+        };
+
+        if step_dir != 0 {
+            match self.selected_row {
+                ROW_PRESET => {
+                    let cur = self.current_preset().unwrap_or(SnowPreset::Off);
+                    self.set_preset(cur.step(step_dir));
+                    need_apply = true;
+                    changed_ui = true;
+                }
+                ROW_FALL => {
+                    let n = SNOW_FALL_TIERS.len() as isize;
+                    self.fall_idx = ((self.fall_idx as isize) + step_dir).rem_euclid(n) as usize;
+                    need_apply = true;
+                    changed_ui = true;
+                }
+                ROW_DEPTH => {
+                    let n = SNOW_DEPTH_TIERS.len() as isize;
+                    self.depth_idx = ((self.depth_idx as isize) + step_dir).rem_euclid(n) as usize;
+                    need_apply = true;
+                    changed_ui = true;
+                }
+                ROW_TRACKS => {
+                    self.tracks = self.tracks.step(step_dir);
+                    tracks_changed = true;
+                    changed_ui = true;
+                }
+                _ => {}
+            }
+        } else if (rising & (1 << 5)) != 0 && self.selected_row == ROW_RESET {
+            if !self.is_off() || self.restore_pending {
+                self.fall_idx = 0;
+                self.depth_idx = 0;
+                need_apply = true;
+                changed_ui = true;
+            }
+        }
+
+        if need_apply {
+            let _ = self.apply(true);
+        } else if tracks_changed {
+            if !self.is_off() {
+                self.sync_trail_params();
+            }
+            tracing::info!(tracks = self.tracks.name(), "snow mod: track strength changed");
+        }
+        if changed_ui {
+            self.refresh_panel();
+        }
+        true
     }
 
     /// Resolves the live Hurricane weather index strictly by matching `HURRICANE_WEATHER_HASH`
@@ -986,12 +1317,10 @@ impl SnowController {
             return false;
         }
         let Some(live_mgr_u64) = self.read_img_u64(RVA_SNOW_TRACKS_MGR) else {
-            // Transient read failure: retain snapshot for retry instead of discarding.
             return false;
         };
         let live_mgr = live_mgr_u64 as usize;
         if live_mgr != saved.mgr_ptr || !is_valid_user_range(live_mgr, SNOW_TRACKS_STRUCT_LEN) {
-            // Confirmed manager instance change or unload: drop obsolete snapshot without writing.
             self.saved_snow_tracks = None;
             return false;
         }
@@ -1090,7 +1419,6 @@ impl SnowController {
                 && s.prof_obj_scale_addr == prof_obj_scale_addr
         });
         if !same_targets {
-            // Strictly read every original byte before capturing snapshot (no invented defaults).
             let mut mat_buf = vec![0u8; mat_cnt];
             if !safe_read_bytes(mat_ptr, &mut mat_buf) {
                 return false;
@@ -1214,11 +1542,10 @@ impl SnowController {
     }
 
     fn sync_trail_params(&mut self) {
-        let (fall_idx, depth_idx) = self.preset.tiers();
-        let ground_on = depth_idx > 0;
-        let shader_depth = SNOW_DEPTH_TIERS[depth_idx];
+        let ground_on = self.depth_idx > 0;
+        let shader_depth = SNOW_DEPTH_TIERS[self.depth_idx].0;
         let track_strength = self.tracks.strength();
-        let (_, _, _, shader_fall, is_blizzard) = SNOW_FALL_TIERS[fall_idx];
+        let (_, _, _, shader_fall, is_blizzard, _) = SNOW_FALL_TIERS[self.fall_idx];
         let blizzard = if is_blizzard { 1.0 } else { 0.0 };
         self.trail.set_params(ground_on, shader_depth, track_strength, shader_fall, blizzard);
         let (xyz, mode) = if ground_on {
@@ -1231,13 +1558,14 @@ impl SnowController {
         self.trail.flush_if_dirty(xyz, mode);
     }
 
-    /// Applies `self.preset` and `self.tracks` to engine memory + GPU trail ring.
+    /// Applies `(self.fall_idx, self.depth_idx, self.tracks)` to engine memory + GPU trail ring.
     fn apply(&mut self, log_change: bool) -> bool {
         if self.image.is_none() {
             return false;
         }
-        let (fall_idx, depth_idx) = self.preset.tiers();
-        let (target_rain_ovr, target_emit, target_snow_ovr, _, is_blizzard) =
+        let fall_idx = self.fall_idx;
+        let depth_idx = self.depth_idx;
+        let (target_rain_ovr, target_emit, target_snow_ovr, _, is_blizzard, _) =
             SNOW_FALL_TIERS[fall_idx];
 
         // 0. Snapshot original precipitation + wetness ONCE before Blizzard or snowfall mutates them.
@@ -1384,19 +1712,25 @@ impl SnowController {
         if depth_idx == 0 {
             let ok_ground_restore = self.restore_fallen_snow();
             let all_restored = ok_weather && ok_fall && ok_ground_restore;
-            if self.preset == SnowPreset::Off {
+            if self.is_off() {
                 self.trail.clear();
                 self.applied_once = false;
                 self.restore_pending = !all_restored;
+                self.last_status = if all_restored {
+                    "已关闭 · 原版状态 (Off)".to_owned()
+                } else {
+                    "正在还原原版状态...".to_owned()
+                };
             } else {
                 self.applied_once = true;
                 self.restore_pending = false;
+                self.last_status = format!("仅飘雪 · {}", SNOW_FALL_TIERS[fall_idx].5);
             }
             self.sync_trail_params();
             self.update_fast_gate();
             if log_change {
                 tracing::info!(
-                    preset = self.preset.name(),
+                    preset = self.summary_label(),
                     tracks = self.tracks.name(),
                     restored = all_restored,
                     "snow mod: applied"
@@ -1485,11 +1819,22 @@ impl SnowController {
 
         self.applied_once = true;
         self.restore_pending = false;
+        self.last_status = if ok_ground {
+            if is_blizzard {
+                format!("已生效 · 飓风干雪 + {}", SNOW_DEPTH_TIERS[depth_idx].1)
+            } else if fall_idx > 0 {
+                format!("已生效 · {} + {}", SNOW_FALL_TIERS[fall_idx].5, SNOW_DEPTH_TIERS[depth_idx].1)
+            } else {
+                format!("已生效 · 仅{}", SNOW_DEPTH_TIERS[depth_idx].1)
+            }
+        } else {
+            "等待进入开放世界加载雪地...".to_owned()
+        };
         self.sync_trail_params();
         self.update_fast_gate();
         if log_change {
             tracing::info!(
-                preset = self.preset.name(),
+                preset = self.summary_label(),
                 tracks = self.tracks.name(),
                 ground_applied = ok_ground,
                 "snow mod: applied"
@@ -1498,61 +1843,24 @@ impl SnowController {
         ok_weather && ok_fall && ok_ground
     }
 
-    fn poll_hotkeys(&mut self, now: Instant) {
-        if !self.hotkeys_enabled
-            || now.duration_since(self.last_hotkey_poll) < Duration::from_millis(16)
-        {
-            return;
-        }
-        self.last_hotkey_poll = now;
-        if !is_own_window_foreground() {
-            // Latch as held while unfocused so holding F11 during refocus never fires a false edge.
-            self.key_was_down = true;
-            return;
-        }
-        // SAFETY: `GetAsyncKeyState` is thread-safe and reads current virtual key state.
-        let down = unsafe { (GetAsyncKeyState(i32::from(VK_F11.0)) as u16 & 0x8000) != 0 };
-        if down && !self.key_was_down {
-            let ctrl =
-                unsafe { (GetAsyncKeyState(i32::from(VK_CONTROL.0)) as u16 & 0x8000) != 0 };
-            let shift =
-                unsafe { (GetAsyncKeyState(i32::from(VK_SHIFT.0)) as u16 & 0x8000) != 0 };
-            if ctrl {
-                if self.preset != SnowPreset::Off || self.restore_pending {
-                    self.preset = SnowPreset::Off;
-                    let _ = self.apply(true);
-                }
-            } else if shift {
-                self.tracks = self.tracks.next();
-                // Keep Off state completely write-free; only flush GPU ring when snow is active.
-                if self.preset != SnowPreset::Off {
-                    self.sync_trail_params();
-                }
-                tracing::info!(tracks = self.tracks.name(), "snow mod: track strength changed");
-            } else {
-                self.preset = self.preset.next();
-                let _ = self.apply(true);
-            }
-        }
-        self.key_was_down = down;
-    }
-
     fn tick(&mut self) {
         let now = Instant::now();
-        self.poll_hotkeys(now);
-
-        if self.preset == SnowPreset::Off {
+        if self.is_off() {
             if self.restore_pending && now.duration_since(self.last_retry) >= Duration::from_millis(250) {
                 self.last_retry = now;
                 let _ = self.apply(false);
+                if self.panel_open {
+                    self.refresh_panel();
+                }
             }
             return;
         }
         if self.image.is_none() {
             return;
         }
-        let (fall_idx, depth_idx) = self.preset.tiers();
-        let (target_rain_ovr, target_emit, target_snow_ovr, shader_fall, is_blizzard) =
+        let fall_idx = self.fall_idx;
+        let depth_idx = self.depth_idx;
+        let (target_rain_ovr, target_emit, target_snow_ovr, shader_fall, is_blizzard, _) =
             SNOW_FALL_TIERS[fall_idx];
 
         let mut need_reapply = !self.applied_once;
@@ -1601,6 +1909,9 @@ impl SnowController {
 
         if need_reapply {
             let _ = self.apply(false);
+            if self.panel_open {
+                self.refresh_panel();
+            }
         }
 
         if fall_idx > 0
@@ -1621,7 +1932,7 @@ impl SnowController {
 
         let blizzard_f = if is_blizzard { 1.0 } else { 0.0 };
         if depth_idx > 0 {
-            let shader_depth = SNOW_DEPTH_TIERS[depth_idx];
+            let shader_depth = SNOW_DEPTH_TIERS[depth_idx].0;
             let track_strength = self.tracks.strength();
             self.trail.set_params(true, shader_depth, track_strength, shader_fall, blizzard_f);
             if let Some((actor_id, pos, actor_mode)) = self.live_player_pos() {
@@ -1643,19 +1954,6 @@ impl SnowController {
     }
 }
 
-fn is_own_window_foreground() -> bool {
-    // SAFETY: Win32 window ownership query against our own PID.
-    unsafe {
-        let fg = GetForegroundWindow();
-        if fg.0.is_null() {
-            return false;
-        }
-        let mut pid: u32 = 0;
-        let _ = GetWindowThreadProcessId(fg, Some(&mut pid));
-        pid == GetCurrentProcessId()
-    }
-}
-
 static SNOW_TICK_ACTIVE: AtomicBool = AtomicBool::new(false);
 static CONTROLLER: OnceLock<Mutex<SnowController>> = OnceLock::new();
 
@@ -1670,7 +1968,26 @@ pub fn register_title(base: usize, image_size: usize, build_hash: &str) {
     let _ = ctrl.register_title(base, image_size, build_hash);
 }
 
-/// Per-present tick hook. Zero-cost atomic early return when unarmed or disabled with hotkeys off.
+/// Handles focus-gated keys from `larp_hle::modules::gameinput` (`F11` toggles the top-right
+/// Snow & Blizzard Panel; arrows/`Enter`/`Esc` navigate while open). Returns `true` when panel
+/// navigation keys should be hidden from the game (including until closing keys release).
+#[allow(clippy::too_many_arguments)]
+pub fn handle_keys(
+    focused: bool,
+    menu_blocked: bool,
+    f11: bool,
+    up: bool,
+    down: bool,
+    left: bool,
+    right: bool,
+    enter: bool,
+    esc: bool,
+) -> bool {
+    let mut ctrl = controller().lock().unwrap_or_else(|e| e.into_inner());
+    ctrl.handle_keys(focused, menu_blocked, f11, up, down, left, right, enter, esc)
+}
+
+/// Per-present tick hook. Zero-cost atomic early return when unarmed or snow is off.
 pub(crate) fn tick() {
     if !SNOW_TICK_ACTIVE.load(Ordering::Relaxed) {
         return;
@@ -1685,7 +2002,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn env_preset_and_track_parsing_and_cycling() {
+    fn env_preset_and_track_parsing_and_stepping() {
         assert_eq!(SnowPreset::from_env("off"), Some(SnowPreset::Off));
         assert_eq!(SnowPreset::from_env("LIGHT"), Some(SnowPreset::Light));
         assert_eq!(SnowPreset::from_env("50cm"), Some(SnowPreset::Deep));
@@ -1696,17 +2013,66 @@ mod tests {
 
         let mut p = SnowPreset::Off;
         for _ in 0..8 {
-            p = p.next();
+            p = p.step(1);
         }
         assert_eq!(p, SnowPreset::Off);
+        assert_eq!(SnowPreset::Off.step(-1), SnowPreset::FallOnly);
 
         assert_eq!(TrackPreset::from_env("std"), Some(TrackPreset::Standard));
         assert_eq!(TrackPreset::from_env("deep"), Some(TrackPreset::Deep));
-        let mut tr = TrackPreset::Off;
-        for _ in 0..4 {
-            tr = tr.next();
-        }
-        assert_eq!(tr, TrackPreset::Off);
+        assert_eq!(TrackPreset::Off.step(-1), TrackPreset::Deep);
+    }
+
+    #[test]
+    fn panel_navigation_custom_mix_focus_latch_and_esc_swallow_until_release() {
+        let mut ctrl = SnowController::from_env();
+        ctrl.hotkeys_enabled = true;
+        ctrl.image = Some((0x1_0000_0000, 0x1000));
+
+        // Refocusing while F11 is already held must NOT open the panel spuriously.
+        assert!(!ctrl.handle_keys(false, false, false, false, false, false, false, false, false));
+        assert!(!ctrl.handle_keys(true, false, true, false, false, false, false, false, false));
+        assert!(!ctrl.panel_open);
+        assert!(!ctrl.handle_keys(true, false, false, false, false, false, false, false, false));
+
+        // Clean F11 press opens panel.
+        assert!(ctrl.handle_keys(true, false, true, false, false, false, false, false, false));
+        assert!(ctrl.panel_open);
+        assert!(ctrl.handle_keys(true, false, false, false, false, false, false, false, false));
+
+        // Row 0 -> Right selects Light (1, 1)
+        assert!(ctrl.handle_keys(true, false, false, false, false, false, true, false, false));
+        assert_eq!((ctrl.fall_idx, ctrl.depth_idx), (1, 1));
+        assert!(ctrl.handle_keys(true, false, false, false, false, false, false, false, false));
+
+        // Down to Row 2 (Depth) and step Right twice -> custom mix (fall=1, depth=3)
+        assert!(ctrl.handle_keys(true, false, false, false, true, false, false, false, false));
+        assert!(ctrl.handle_keys(true, false, false, false, false, false, false, false, false));
+        assert!(ctrl.handle_keys(true, false, false, false, true, false, false, false, false));
+        assert!(ctrl.handle_keys(true, false, false, false, false, false, false, false, false));
+        assert_eq!(ctrl.selected_row, ROW_DEPTH);
+        assert!(ctrl.handle_keys(true, false, false, false, false, false, true, false, false));
+        assert!(ctrl.handle_keys(true, false, false, false, false, false, false, false, false));
+        assert!(ctrl.handle_keys(true, false, false, false, false, false, true, false, false));
+        assert!(ctrl.handle_keys(true, false, false, false, false, false, false, false, false));
+        assert_eq!((ctrl.fall_idx, ctrl.depth_idx), (1, 3));
+        assert!(ctrl.current_preset().is_none());
+
+        let panel = ctrl.build_panel();
+        assert!(panel.rows.len() >= 8);
+        assert!(panel.columns >= 46);
+
+        // Esc closes panel AND keeps swallowing Esc across subsequent held frames until released!
+        assert!(ctrl.handle_keys(true, false, false, false, false, false, false, false, true));
+        assert!(!ctrl.panel_open);
+        assert!(ctrl.handle_keys(true, false, false, false, false, false, false, false, true));
+        assert!(!ctrl.handle_keys(true, false, false, false, false, false, false, false, false));
+
+        // Opening F10 settings menu auto-closes snow panel and yields input.
+        assert!(ctrl.handle_keys(true, false, true, false, false, false, false, false, false));
+        assert!(ctrl.panel_open);
+        assert!(!ctrl.handle_keys(true, true, false, false, false, false, false, false, false));
+        assert!(!ctrl.panel_open);
     }
 
     #[test]
@@ -1714,8 +2080,6 @@ mod tests {
         let mut ctrl = SnowController::from_env();
         assert!(!ctrl.register_title(0x1_0000_0000, 0x1000, "0000000000000000"));
         assert!(ctrl.image.is_none());
-
-        // Image bounds guard rejects data RVAs beyond mapped image_size.
         assert!(image_rva(0x1_0000_0000, 0x1000, RVA_WEATHER_FORCE, 4).is_none());
         assert_eq!(image_rva(0x1_0000_0000, 0x2000, 0x1000, 4), Some(0x1_0000_1000));
     }
@@ -1782,8 +2146,7 @@ mod tests {
             coords: false,
         };
 
-        // Activate Deep (50cm)
-        ctrl.preset = SnowPreset::Deep;
+        ctrl.set_preset(SnowPreset::Deep);
         assert!(ctrl.apply(false));
         assert_eq!(read_u32(fallen_mgr.as_ptr() as usize + FALLEN_SNOW_MODE), Some(3));
         assert_eq!(read_u8(fallen_mgr.as_ptr() as usize + FALLEN_SNOW_PASS4_FLAG), Some(1));
@@ -1794,8 +2157,7 @@ mod tests {
         assert!((read_f32(prof0.as_ptr() as usize + SNOW_TRACKS_PROF_DEPTH_OFF).unwrap() - 3.20).abs() < 1e-4);
         assert!((read_f32(prof_obj.as_ptr() as usize + 0x44).unwrap() - 4.80).abs() < 1e-4);
 
-        // Turn Off -> byte-exact vanilla restore
-        ctrl.preset = SnowPreset::Off;
+        ctrl.set_preset(SnowPreset::Off);
         assert!(ctrl.apply(false));
         assert_eq!(read_u32(fallen_mgr.as_ptr() as usize + FALLEN_SNOW_MODE), Some(0));
         assert_eq!(read_u8(fallen_mgr.as_ptr() as usize + FALLEN_SNOW_PASS4_FLAG), Some(0));
@@ -1852,8 +2214,7 @@ mod tests {
             coords: false,
         };
 
-        // Engage Blizzard -> locks Hurricane #45 with zero rain/wetness
-        ctrl.preset = SnowPreset::Blizzard;
+        ctrl.set_preset(SnowPreset::Blizzard);
         let _ = ctrl.apply(false);
         assert_eq!(read_i32(base + RVA_WEATHER_FORCE), Some(45));
         assert_eq!(read_u8(base + RVA_WEATHER_FORCE_FLAG), Some(1));
@@ -1862,8 +2223,7 @@ mod tests {
         assert!((read_f32(base + RVA_WEATHER_WETNESS_B).unwrap() - 0.0).abs() < 1e-5);
         assert!((read_f32(base + RVA_SNOW_OVR).unwrap() - 1.0).abs() < 1e-5);
 
-        // Transition Blizzard -> GroundOnly (fall_idx = 0) restores weather AND both wetness fields
-        ctrl.preset = SnowPreset::GroundOnly;
+        ctrl.set_preset(SnowPreset::GroundOnly);
         let _ = ctrl.apply(false);
         assert_eq!(read_u32(base + RVA_WEATHER_PREV), Some(17));
         assert_eq!(read_u32(base + RVA_WEATHER_NEXT), Some(17));
@@ -1875,7 +2235,6 @@ mod tests {
         assert!((read_f32(base + RVA_RAIN_GLOBAL_OVR).unwrap() - (-1.0)).abs() < 1e-5);
         assert!((read_f32(base + RVA_SNOW_OVR).unwrap() - (-1.0)).abs() < 1e-5);
 
-        // Without HURRICANE_WEATHER_HASH in table, resolve_hurricane_idx refuses blind fallback
         weather_types[slot45..slot45 + 4].copy_from_slice(&0u32.to_le_bytes());
         assert_eq!(ctrl.resolve_hurricane_idx(), None);
     }

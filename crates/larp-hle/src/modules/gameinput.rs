@@ -440,6 +440,38 @@ fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     keys
 }
 
+/// Standalone Snow & Blizzard panel keys (`F11` toggles the top-right panel;
+/// while open or until closing keys release, arrow keys, `Enter`, and `Esc` are hidden from the title).
+/// Automatically yields and closes if the `F10` settings menu or prewarm owns input.
+fn snow_keys(mut keys: Vec<KeyState>, menu_or_prewarm_blocked: bool) -> Vec<KeyState> {
+    const F11: u8 = 0x7A;
+    const UP: u8 = 0x26;
+    const DOWN: u8 = 0x28;
+    const LEFT: u8 = 0x25;
+    const RIGHT: u8 = 0x27;
+    const ENTER: u8 = 0x0D;
+    const ESC: u8 = 0x1B;
+    let has = |vk: u8| keys.iter().any(|k| k.virtual_key == vk);
+    let focused = host::focused();
+    let swallow_nav = larp_gpu::snow::handle_keys(
+        focused,
+        menu_or_prewarm_blocked,
+        has(F11),
+        has(UP),
+        has(DOWN),
+        has(LEFT),
+        has(RIGHT),
+        has(ENTER),
+        has(ESC),
+    );
+    if swallow_nav {
+        keys.retain(|k| !matches!(k.virtual_key, F11 | UP | DOWN | LEFT | RIGHT | ENTER | ESC));
+    } else {
+        keys.retain(|k| k.virtual_key != F11);
+    }
+    keys
+}
+
 /// Diagnostics: F7 captures the next frame with its targets
 /// (`larp_gpu::capture::key`); F8, while the pass recorder is on
 /// (`larp_gpu::passrec`), starts or stops its continuous recording. The
@@ -952,6 +984,7 @@ impl Hub {
         // Neutralise mapped mouse buttons as well as host keys/pads while
         // the settings overlay or pipeline prewarm owns input.
         let blocked = menu_input(&pads, &keys) || larp_gpu::pipeline::holding_input();
+        let keys = snow_keys(keys, blocked);
         let events = self.state().poll(&self.devices, pads, keys, blocked);
         stats::polled();
         self.deliver(events);
@@ -1907,7 +1940,7 @@ mod host {
     }
 
     /// The foreground window is one of ours (the title's or our fallback).
-    fn focused() -> bool {
+    pub(super) fn focused() -> bool {
         let mut process = 0;
         // SAFETY: plain queries; a null window gives process 0.
         unsafe {

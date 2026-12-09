@@ -114,6 +114,63 @@ struct ElideSelectStats {
     budget_exhausted_blocks: usize,
 }
 
+/// Reusable, hash-free scratch arena for [`Module::elide_masked_selects`].
+///
+/// Every container is a plain `Vec` (so per-block `clear()` is strictly `O(1)`)
+/// scoped to relevant candidate blocks, tracked pure span IDs, per-block select
+/// predicates, or replaced selects rather than the whole module
+/// (`self.insts.len()`), and is reused across fixpoint rounds of
+/// [`Module::optimise`].
+#[derive(Default)]
+struct ElideSelectScratch {
+    reached: Vec<bool>,
+    reach_stack: Vec<usize>,
+    /// `(blk_id, first_sel_pos, last_sel_pos, local_start, local_end)` for
+    /// reachable blocks containing at least two `Op::Select(V::Inst(_), ..)`.
+    cand_blocks: Vec<(usize, u32, u32, u32, u32)>,
+    /// Sorted `(inst_id, local_idx)` pairs for tracked pure instructions inside
+    /// candidate `[first_sel..=last_sel]` spans (`O(log M)` binary search, zero
+    /// hashing or collision paths).
+    sorted_insts: Vec<(u32, u32)>,
+    total_uses: Vec<u32>,
+    /// Per-block selects `(cond_id, body_pos, sid)` grouped by `(cond_id, body_pos)`.
+    blk_sels: Vec<(u32, u32, u32)>,
+    /// Distinct sorted predicate instruction IDs in the current block (`0..P`).
+    blk_cond_ids: Vec<u32>,
+    /// `(first_body_pos, ci)` ordering predicates deterministically by first use.
+    blk_cond_order: Vec<(u32, u32)>,
+    /// Contiguous `[start, end)` slices into `blk_sels` for each `ci in 0..P`.
+    sel_range: Vec<(u32, u32)>,
+    /// Per-block `i1 and` predicate descendant pairs `(anc_ci, depth, k_ci)`
+    /// sorted by `(anc_ci, depth, k_ci)` so the 63-descendant cap always keeps
+    /// shallowest descendants first.
+    desc_pairs: Vec<(u32, u8, u32)>,
+    /// Contiguous `[start, end)` slices into `desc_pairs` for each `anc_ci in 0..P`
+    /// (length capped at 63 so `valid_cs.len() <= 64`).
+    desc_range: Vec<(u32, u32)>,
+    in_valid: Vec<u32>,
+    valid_cs: Vec<u32>,
+    /// Per-block backward-walk state sized only to `local_end - local_start`.
+    rem_gen: Vec<u32>,
+    rem_val: Vec<u32>,
+    masked_gen: Vec<u32>,
+    replaced_in_blk: Vec<bool>,
+    queue: Vec<u32>,
+    /// Sparse replacement & path-compression tables sized only to replaced selects.
+    repl_pairs: Vec<(u32, V)>,
+    resolved: Vec<Option<V>>,
+    resolve_mark: Vec<u32>,
+    chain: Vec<u32>,
+}
+
+#[inline]
+fn lookup_sorted_u32(table: &[(u32, u32)], key: u32) -> Option<u32> {
+    table
+        .binary_search_by_key(&key, |&(k, _)| k)
+        .ok()
+        .map(|i| table[i].1)
+}
+
 /// Result of looking up (and inserting on miss) an instruction in [`InstSet`].
 #[derive(Debug)]
 enum Lookup {
@@ -490,28 +547,32 @@ pub(super) fn effect(f: &Func) -> Effect {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
-        let effects = (passes & (FOLD | REUSE | FACTS | LOADS | FIXED | MASKED_SELECT | DEAD) != 0)
-            .then(|| self.effects());
+        let needs_merge = passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0;
+        let effects = (needs_merge || passes & DEAD != 0).then(|| self.effects());
         let mut dead_clean = false;
-        if passes & (FOLD | REUSE | FACTS | LOADS | FIXED | MASKED_SELECT) != 0 {
-            let effects = effects.as_deref().expect("effects computed");
+        let mut masked_select_scratch = ElideSelectScratch::default();
+        if needs_merge || passes & MASKED_SELECT != 0 {
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
             // branch that goes one way leaves blocks with one way in.
             for _ in 0..8 {
                 let mut changed = false;
-                if passes & FOLD != 0 {
-                    changed |= self.factor_select_i1();
-                }
-                changed |= self.merge(passes, effects);
-                if passes & LOADS != 0 {
-                    changed |= self.coalesce_raw_loads(effects);
+                if needs_merge {
+                    let effects = effects.as_deref().expect("effects computed");
+                    if passes & FOLD != 0 {
+                        changed |= self.factor_select_i1();
+                    }
+                    changed |= self.merge(passes, effects);
+                    if passes & LOADS != 0 {
+                        changed |= self.coalesce_raw_loads(effects);
+                    }
                 }
                 if passes & MASKED_SELECT != 0 {
-                    changed |= self.elide_masked_selects();
+                    changed |= self.elide_masked_selects_with_scratch(&mut masked_select_scratch);
                 }
                 let mut reached = None;
                 if passes & FOLD != 0 {
+                    let effects = effects.as_deref().expect("effects computed");
                     changed |= self.retype_float_phis();
                     let pruned = self.prune();
                     changed |= pruned;
@@ -612,153 +673,160 @@ impl Module {
     /// inside `s`'s own block never adds any value to any block's `live-in` set,
     /// while killing dead `f` live ranges and collapsing chained predicated
     /// arithmetic directly).
-    fn elide_masked_selects(&mut self) -> bool {
-        self.elide_masked_selects_inner().changed
+    #[cfg(test)]
+    fn elide_masked_selects_inner(&mut self) -> ElideSelectStats {
+        let mut scratch = ElideSelectScratch::default();
+        self.elide_masked_selects_with_scratch_stats(&mut scratch)
     }
 
-    fn elide_masked_selects_inner(&mut self) -> ElideSelectStats {
+    fn elide_masked_selects_with_scratch(&mut self, scratch: &mut ElideSelectScratch) -> bool {
+        self.elide_masked_selects_with_scratch_stats(scratch)
+            .changed
+    }
+
+    fn elide_masked_selects_with_scratch_stats(
+        &mut self,
+        scratch: &mut ElideSelectScratch,
+    ) -> ElideSelectStats {
         let mut stats = ElideSelectStats::default();
         if self.blocks.is_empty() || self.insts.is_empty() {
             return stats;
         }
-        let reached = self.reached();
-        let has_select = self.blocks.iter().enumerate().any(|(b, blk)| {
-            reached[b]
-                && blk
-                    .body
-                    .iter()
-                    .any(|&id| matches!(self.insts[id as usize].op, Op::Select(V::Inst(_), _, _)))
-        });
-        if !has_select {
+        self.fill_reached(&mut scratch.reached, &mut scratch.reach_stack);
+
+        // 1. Identify reachable candidate blocks with >= 2 `Select(V::Inst(_), ..)`.
+        //    A block with 0 or 1 such select can never mask an earlier select in
+        //    the same block, so skip it with zero instruction-sized allocations.
+        scratch.cand_blocks.clear();
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !scratch.reached[b] {
+                continue;
+            }
+            let mut first_sel = u32::MAX;
+            let mut last_sel = 0u32;
+            let mut sel_cnt = 0u32;
+            for (pos, &id) in blk.body.iter().enumerate() {
+                if matches!(self.insts[id as usize].op, Op::Select(V::Inst(_), _, _)) {
+                    let p = pos as u32;
+                    if first_sel == u32::MAX {
+                        first_sel = p;
+                    }
+                    last_sel = p;
+                    sel_cnt = sel_cnt.saturating_add(1);
+                }
+            }
+            if sel_cnt >= 2 {
+                scratch.cand_blocks.push((b, first_sel, last_sel, 0, 0));
+            }
+        }
+        if scratch.cand_blocks.is_empty() {
             return stats;
         }
 
-        let n = self.insts.len();
-        let mut total_uses = vec![0u32; n];
-        let mut def_block = vec![usize::MAX; n];
-        let mut pos_in_block = vec![u32::MAX; n];
-        let mut is_pure = vec![false; n];
-        // Flat instruction-indexed adjacency list for `i1` `and` predicate
-        // children (`(child_id, next_edge)`), avoiding hash-map collision paths.
-        let mut child_head = vec![EMPTY_SLOT; n];
-        let mut child_tail = vec![EMPTY_SLOT; n];
-        let mut child_edges: Vec<(u32, u32)> = Vec::new();
-        let mut has_select_in_block = vec![false; self.blocks.len()];
-
-        for (b, blk) in self.blocks.iter().enumerate() {
-            if !reached[b] {
-                continue;
+        // 2. Index ONLY pure instructions inside candidate `[first_sel..=last_sel]`
+        //    spans in exact block-body order. Each candidate block owns a
+        //    contiguous `[local_start..local_end)` slice, encoding both
+        //    `def_block == blk_id` and intra-block ordering without any
+        //    module-sized arrays or hash tables.
+        scratch.sorted_insts.clear();
+        let mut next_local = 0u32;
+        let mut min_cand_id = u32::MAX;
+        let mut max_cand_id = 0u32;
+        for entry in &mut scratch.cand_blocks {
+            let (b, first_sel, last_sel, ref mut local_start, ref mut local_end) = *entry;
+            *local_start = next_local;
+            for &id in &self.blocks[b].body[first_sel as usize..=last_sel as usize] {
+                if self.is_pure_lane_scalar_op(id) {
+                    scratch.sorted_insts.push((id, next_local));
+                    next_local += 1;
+                    min_cand_id = min_cand_id.min(id);
+                    max_cand_id = max_cand_id.max(id);
+                }
             }
-            for &p in &blk.phis {
-                def_block[p as usize] = b;
-            }
-            for (pos, &id) in blk.body.iter().enumerate() {
-                def_block[id as usize] = b;
-                pos_in_block[id as usize] = pos as u32;
-                is_pure[id as usize] = self.is_pure_lane_scalar_op(id);
-            }
+            *local_end = next_local;
         }
+        scratch.sorted_insts.sort_unstable_by_key(|&(id, _)| id);
 
-        let mut push_child = |parent: u32, child: u32| {
-            let e = child_edges.len() as u32;
-            child_edges.push((child, EMPTY_SLOT));
-            let p = parent as usize;
-            if child_head[p] == EMPTY_SLOT {
-                child_head[p] = e;
-            } else {
-                child_edges[child_tail[p] as usize].1 = e;
-            }
-            child_tail[p] = e;
-        };
+        let tracked_len = next_local as usize;
+        scratch.total_uses.clear();
+        scratch.total_uses.resize(tracked_len, 0);
 
-        for (b, blk) in self.blocks.iter().enumerate() {
-            if !reached[b] {
-                continue;
-            }
+        // 3. Count exact module-wide uses ONLY for tracked candidate instructions.
+        {
+            let sorted_insts = &scratch.sorted_insts;
+            let total_uses = &mut scratch.total_uses;
             let mut bump = |v: V| {
-                if let V::Inst(id) = v {
-                    total_uses[id as usize] = total_uses[id as usize].saturating_add(1);
+                if let V::Inst(id) = v
+                    && id >= min_cand_id
+                    && id <= max_cand_id
+                    && let Some(li) = lookup_sorted_u32(sorted_insts, id)
+                {
+                    total_uses[li as usize] = total_uses[li as usize].saturating_add(1);
                 }
             };
-            for &p in &blk.phis {
-                for_each_operand(&self.insts[p as usize].op, &mut bump);
-            }
-            for &id in &blk.body {
-                let idx = id as usize;
-                for_each_operand(&self.insts[idx].op, &mut bump);
-                match self.insts[idx].op {
-                    Op::Select(V::Inst(_), _, _) => {
-                        has_select_in_block[b] = true;
-                    }
-                    Op::Bin(Bin::And, a, b_op) if self.int_bits(self.insts[idx].ty) == Some(1) => {
-                        if let V::Inst(ai) = a {
-                            push_child(ai, id);
-                        }
-                        if let V::Inst(bi) = b_op
-                            && V::Inst(bi) != a
-                        {
-                            push_child(bi, id);
-                        }
-                    }
-                    _ => {}
+            for (b, blk) in self.blocks.iter().enumerate() {
+                if !scratch.reached[b] {
+                    continue;
                 }
-            }
-            if let Some(Term::CondBr(c, ..)) = blk.term {
-                bump(c);
+                for &p in &blk.phis {
+                    for_each_operand(&self.insts[p as usize].op, &mut bump);
+                }
+                for &id in &blk.body {
+                    for_each_operand(&self.insts[id as usize].op, &mut bump);
+                }
+                if let Some(Term::CondBr(c, ..)) = blk.term {
+                    bump(c);
+                }
             }
         }
 
-        // Flat instruction-indexed per-block select grouping reused across blocks
-        // via `blk_stamp` (strictly O(|block|) per block, zero hashing).
-        let mut sel_gen = vec![0u32; n];
-        let mut sel_head = vec![EMPTY_SLOT; n];
-        let mut sel_tail = vec![EMPTY_SLOT; n];
-        let mut sel_count = vec![0u32; n];
-        let mut blk_stamp = 0u32;
-        let mut blk_sel_nodes: Vec<(u32, u32)> = Vec::new();
-        let mut blk_cond_order: Vec<u32> = Vec::new();
+        scratch.repl_pairs.clear();
+        let mut min_repl_id = u32::MAX;
+        let mut max_repl_id = 0u32;
 
-        let mut in_valid = vec![0u32; n];
-        let mut rem_gen = vec![0u32; n];
-        let mut rem_val = vec![0u32; n];
-        let mut masked_gen = vec![0u32; n];
-        let mut stamp = 0u32;
-        let mut valid_cs: Vec<u32> = Vec::new();
-        let mut bfs: Vec<(u32, u8)> = Vec::new();
-        let mut queue: Vec<usize> = Vec::new();
-        let mut replacements: Vec<Option<V>> = vec![None; n];
-        let mut replaced_ids: Vec<u32> = Vec::new();
+        // 4. Process each candidate block independently using compact, hash-free
+        //    per-block tables (`Vec::clear()` is O(1) across blocks).
+        for cand_i in 0..scratch.cand_blocks.len() {
+            let (blk_id, first_sel, last_sel, local_start, local_end) = scratch.cand_blocks[cand_i];
+            let blk_pure = (local_end - local_start) as usize;
+            let blk = &self.blocks[blk_id];
 
-        for (blk_id, blk) in self.blocks.iter().enumerate() {
-            if !reached[blk_id] || !has_select_in_block[blk_id] {
-                continue;
-            }
-            blk_stamp = blk_stamp.wrapping_add(1);
-            if blk_stamp == 0 {
-                sel_gen.fill(0);
-                blk_stamp = 1;
-            }
-            blk_sel_nodes.clear();
-            blk_cond_order.clear();
+            scratch.blk_sels.clear();
+            scratch.blk_cond_ids.clear();
+            scratch.blk_cond_order.clear();
+            scratch.sel_range.clear();
 
-            for &id in &blk.body {
+            for (off, &id) in blk.body[first_sel as usize..=last_sel as usize]
+                .iter()
+                .enumerate()
+            {
                 if let Op::Select(V::Inst(c), _, _) = self.insts[id as usize].op {
-                    let ci = c as usize;
-                    let node = blk_sel_nodes.len() as u32;
-                    blk_sel_nodes.push((id, EMPTY_SLOT));
-                    if sel_gen[ci] != blk_stamp {
-                        sel_gen[ci] = blk_stamp;
-                        sel_head[ci] = node;
-                        sel_tail[ci] = node;
-                        sel_count[ci] = 1;
-                        blk_cond_order.push(c);
-                    } else {
-                        blk_sel_nodes[sel_tail[ci] as usize].1 = node;
-                        sel_tail[ci] = node;
-                        sel_count[ci] = sel_count[ci].saturating_add(1);
-                    }
+                    scratch.blk_sels.push((c, first_sel + off as u32, id));
                 }
             }
+            // Group selects by `(cond_id, body_pos)` in worst-case O(S log S)
+            // without any hash table or bucket-clearing overhead.
+            scratch.blk_sels.sort_unstable_by_key(|&(c, pos, _)| (c, pos));
+            let mut sel_pos = 0usize;
+            while sel_pos < scratch.blk_sels.len() {
+                let (c, first_pos, _) = scratch.blk_sels[sel_pos];
+                let start = sel_pos;
+                sel_pos += 1;
+                while sel_pos < scratch.blk_sels.len() && scratch.blk_sels[sel_pos].0 == c {
+                    sel_pos += 1;
+                }
+                let ci = scratch.blk_cond_ids.len() as u32;
+                scratch.blk_cond_ids.push(c);
+                scratch.blk_cond_order.push((first_pos, ci));
+                scratch.sel_range.push((start as u32, sel_pos as u32));
+            }
+            // Preserve block-body predicate encounter order deterministically.
+            scratch.blk_cond_order.sort_unstable_by_key(|&(pos, _)| pos);
+
+            let cond_len = scratch.blk_cond_ids.len();
+            scratch.desc_pairs.clear();
+            scratch.desc_range.clear();
+            scratch.desc_range.resize(cond_len, (0, 0));
 
             let mut budget = blk
                 .body
@@ -774,55 +842,115 @@ impl Module {
                 true
             };
 
-            for &c in &blk_cond_order {
-                let ci = c as usize;
-                let has_children = child_head[ci] != EMPTY_SLOT;
-                if sel_count[ci] < 2 && !has_children {
+            // Build per-block `i1 and` implication edges (depth <= 4) by walking
+            // upward from each select condition in `blk_id` (<= 31 nodes on stack,
+            // zero module-sized adjacency arrays, O(log P) sorted lookup). Sorting
+            // by `(anc_ci, depth, k_ci)` ensures the 63-descendant cap prefers
+            // shallowest descendants over deeper ones regardless of instruction ID.
+            let mut block_exhausted = false;
+            for k_ci in 0..cond_len {
+                let k_id = scratch.blk_cond_ids[k_ci];
+                let mut anc_q: [(u32, u8); 31] = [(0, 0); 31];
+                anc_q[0] = (k_id, 0);
+                let mut q_head = 0usize;
+                let mut q_len = 1usize;
+                while q_head < q_len {
+                    let (cur, depth) = anc_q[q_head];
+                    q_head += 1;
+                    if depth >= 4 {
+                        continue;
+                    }
+                    if self.int_bits(self.insts[cur as usize].ty) != Some(1) {
+                        continue;
+                    }
+                    let Op::Bin(Bin::And, a, b_op) = self.insts[cur as usize].op else {
+                        continue;
+                    };
+                    for op in [a, b_op] {
+                        let V::Inst(parent) = op else {
+                            continue;
+                        };
+                        if !consume() {
+                            block_exhausted = true;
+                            break;
+                        }
+                        if anc_q[..q_len].iter().any(|&(id, _)| id == parent) {
+                            continue;
+                        }
+                        let next_depth = depth + 1;
+                        if q_len < anc_q.len() {
+                            anc_q[q_len] = (parent, next_depth);
+                            q_len += 1;
+                        }
+                        if let Ok(anc) = scratch.blk_cond_ids.binary_search(&parent) {
+                            scratch.desc_pairs.push((anc as u32, next_depth, k_ci as u32));
+                        }
+                    }
+                    if block_exhausted {
+                        break;
+                    }
+                }
+                if block_exhausted {
+                    break;
+                }
+            }
+            if block_exhausted {
+                stats.budget_exhausted_blocks += 1;
+                continue;
+            }
+            scratch.desc_pairs.sort_unstable();
+            let mut dp = 0usize;
+            while dp < scratch.desc_pairs.len() {
+                let anc = scratch.desc_pairs[dp].0 as usize;
+                let start = dp;
+                dp += 1;
+                while dp < scratch.desc_pairs.len() && scratch.desc_pairs[dp].0 as usize == anc {
+                    dp += 1;
+                }
+                let end = start + (dp - start).min(63);
+                scratch.desc_range[anc] = (start as u32, end as u32);
+            }
+
+            scratch.in_valid.clear();
+            scratch.in_valid.resize(cond_len, 0);
+            scratch.rem_gen.clear();
+            scratch.rem_gen.resize(blk_pure, 0);
+            scratch.rem_val.clear();
+            scratch.rem_val.resize(blk_pure, 0);
+            scratch.masked_gen.clear();
+            scratch.masked_gen.resize(blk_pure, 0);
+            scratch.replaced_in_blk.clear();
+            scratch.replaced_in_blk.resize(blk_pure, false);
+            let mut stamp = 0u32;
+
+            for order_i in 0..scratch.blk_cond_order.len() {
+                let ci = scratch.blk_cond_order[order_i].1 as usize;
+                let (sel_start, sel_end) = scratch.sel_range[ci];
+                let (desc_start, desc_end) = scratch.desc_range[ci];
+                if sel_end - sel_start < 2 && desc_start == desc_end {
                     continue;
                 }
                 stamp = stamp.wrapping_add(1);
                 if stamp == 0 {
-                    in_valid.fill(0);
-                    rem_gen.fill(0);
-                    masked_gen.fill(0);
+                    scratch.in_valid.fill(0);
+                    scratch.rem_gen.fill(0);
+                    scratch.masked_gen.fill(0);
                     stamp = 1;
                 }
-                valid_cs.clear();
-                bfs.clear();
-                bfs.push((c, 0));
-                in_valid[ci] = stamp;
-                valid_cs.push(c);
-                let mut head = 0usize;
+                scratch.valid_cs.clear();
+                scratch.in_valid[ci] = stamp;
+                scratch.valid_cs.push(ci as u32);
+
                 let mut exhausted = false;
-                while head < bfs.len() && valid_cs.len() < 64 {
-                    let (cur, depth) = bfs[head];
-                    head += 1;
+                for di in desc_start..desc_end {
                     if !consume() {
                         exhausted = true;
                         break;
                     }
-                    if depth >= 4 {
-                        continue;
-                    }
-                    let mut edge = child_head[cur as usize];
-                    while edge != EMPTY_SLOT {
-                        if valid_cs.len() >= 64 {
-                            break;
-                        }
-                        if !consume() {
-                            exhausted = true;
-                            break;
-                        }
-                        let (k, next_edge) = child_edges[edge as usize];
-                        if in_valid[k as usize] != stamp {
-                            in_valid[k as usize] = stamp;
-                            valid_cs.push(k);
-                            bfs.push((k, depth + 1));
-                        }
-                        edge = next_edge;
-                    }
-                    if exhausted {
-                        break;
+                    let k_ci = scratch.desc_pairs[di as usize].2;
+                    if scratch.in_valid[k_ci as usize] != stamp {
+                        scratch.in_valid[k_ci as usize] = stamp;
+                        scratch.valid_cs.push(k_ci);
                     }
                 }
                 if exhausted {
@@ -830,48 +958,55 @@ impl Module {
                     break;
                 }
 
-                queue.clear();
-                // Select lists are built in block-body order, so `first_sid` is
-                // the earliest instruction in `blk_id` that can be rewritten for
-                // `c`. Since non-phi operands in a basic block strictly precede
-                // their users, walking before `min_pos` can never reach any
-                // target select of `c`.
-                let first_sid = blk_sel_nodes[sel_head[ci] as usize].0;
-                let min_pos = pos_in_block[first_sid as usize];
+                scratch.queue.clear();
+                // `blk_sels[sel_start..sel_end]` is sorted in block-body order,
+                // so `first_sid` is the earliest instruction in `blk_id` that
+                // can be rewritten for `c`. Since non-phi operands in a basic
+                // block strictly precede their users, walking before `min_local`
+                // can never reach any target select of `c`.
+                let first_sid = scratch.blk_sels[sel_start as usize].2;
+                let min_local = lookup_sorted_u32(&scratch.sorted_insts, first_sid)
+                    .expect("select in candidate span");
+
                 // Strict intra-block guard: only decrement uses of pure
-                // instructions defined in `blk_id` at or after `min_pos`. Any
-                // cross-block use is never decremented, so instructions with
+                // instructions defined in `blk_id` within `[min_local..local_end)`.
+                // Any cross-block use is never decremented, so instructions with
                 // cross-block uses (or defined outside `blk_id`) can never reach
                 // `rem == 0` -> guarantees delta cross-block live-in <= 0.
-                let dec_use = |op_id: usize,
-                               def_block: &[usize],
-                               pos_in_block: &[u32],
-                               blk_id: usize,
-                               min_pos: u32,
-                               is_pure: &[bool],
+                let dec_use = |op_id: u32,
+                               sorted_insts: &[(u32, u32)],
                                total_uses: &[u32],
+                               local_start: u32,
+                               local_end: u32,
+                               min_local: u32,
                                rem_gen: &mut [u32],
                                rem_val: &mut [u32],
                                masked_gen: &mut [u32],
-                               queue: &mut Vec<usize>,
+                               queue: &mut Vec<u32>,
                                stamp: u32| {
-                    let op_pos = pos_in_block[op_id];
-                    if def_block[op_id] != blk_id
-                        || op_pos < min_pos
-                        || !is_pure[op_id]
-                        || total_uses[op_id] == 0
-                    {
+                    if op_id < min_cand_id || op_id > max_cand_id {
                         return;
                     }
-                    if rem_gen[op_id] != stamp {
-                        rem_gen[op_id] = stamp;
-                        rem_val[op_id] = total_uses[op_id];
+                    let Some(li) = lookup_sorted_u32(sorted_insts, op_id) else {
+                        return;
+                    };
+                    if li < min_local || li >= local_end {
+                        return;
                     }
-                    if rem_val[op_id] > 0 {
-                        rem_val[op_id] -= 1;
-                        if rem_val[op_id] == 0 && masked_gen[op_id] != stamp {
-                            masked_gen[op_id] = stamp;
-                            if op_pos > min_pos {
+                    let total = total_uses[li as usize];
+                    if total == 0 {
+                        return;
+                    }
+                    let bi = (li - local_start) as usize;
+                    if rem_gen[bi] != stamp {
+                        rem_gen[bi] = stamp;
+                        rem_val[bi] = total;
+                    }
+                    if rem_val[bi] > 0 {
+                        rem_val[bi] -= 1;
+                        if rem_val[bi] == 0 && masked_gen[bi] != stamp {
+                            masked_gen[bi] = stamp;
+                            if li > min_local {
                                 queue.push(op_id);
                             }
                         }
@@ -882,35 +1017,29 @@ impl Module {
                 // (each edge visited once). Only `Select` is a poison barrier in
                 // LLVM IR (`select(false, poison, f) == f`), so `and i1 c, x` is
                 // intentionally NOT treated as a mask sink.
-                'seed: for &uc in &valid_cs {
-                    let uci = uc as usize;
-                    if sel_gen[uci] != blk_stamp {
-                        continue;
-                    }
-                    let mut node = sel_head[uci];
-                    while node != EMPTY_SLOT {
+                'seed: for &uci in &scratch.valid_cs {
+                    let (u_start, u_end) = scratch.sel_range[uci as usize];
+                    for sel_i in u_start..u_end {
                         if !consume() {
                             exhausted = true;
                             break 'seed;
                         }
-                        let (sid, next_node) = blk_sel_nodes[node as usize];
+                        let sid = scratch.blk_sels[sel_i as usize].2;
                         if let Op::Select(_, V::Inst(t_id), _) = self.insts[sid as usize].op {
                             dec_use(
-                                t_id as usize,
-                                &def_block,
-                                &pos_in_block,
-                                blk_id,
-                                min_pos,
-                                &is_pure,
-                                &total_uses,
-                                &mut rem_gen,
-                                &mut rem_val,
-                                &mut masked_gen,
-                                &mut queue,
+                                t_id,
+                                &scratch.sorted_insts,
+                                &scratch.total_uses,
+                                local_start,
+                                local_end,
+                                min_local,
+                                &mut scratch.rem_gen,
+                                &mut scratch.rem_val,
+                                &mut scratch.masked_gen,
+                                &mut scratch.queue,
                                 stamp,
                             );
                         }
-                        node = next_node;
                     }
                 }
                 if exhausted {
@@ -920,44 +1049,49 @@ impl Module {
 
                 // Propagate backward through strictly pure intra-block per-lane
                 // scalar ops (each queued op has <= 4 operands).
-                while let Some(u) = queue.pop() {
+                while let Some(u) = scratch.queue.pop() {
                     if !consume() {
                         exhausted = true;
                         break;
                     }
-                    match &self.insts[u].op {
+                    match &self.insts[u as usize].op {
                         Op::Select(uc, _, uf)
-                            if matches!(*uc, V::Inst(k) if in_valid[k as usize] == stamp) =>
+                            if matches!(
+                                *uc,
+                                V::Inst(k)
+                                    if scratch
+                                        .blk_cond_ids
+                                        .binary_search(&k)
+                                        .is_ok_and(|ki| scratch.in_valid[ki] == stamp)
+                            ) =>
                         {
                             if let V::Inst(k) = *uc {
                                 dec_use(
-                                    k as usize,
-                                    &def_block,
-                                    &pos_in_block,
-                                    blk_id,
-                                    min_pos,
-                                    &is_pure,
-                                    &total_uses,
-                                    &mut rem_gen,
-                                    &mut rem_val,
-                                    &mut masked_gen,
-                                    &mut queue,
+                                    k,
+                                    &scratch.sorted_insts,
+                                    &scratch.total_uses,
+                                    local_start,
+                                    local_end,
+                                    min_local,
+                                    &mut scratch.rem_gen,
+                                    &mut scratch.rem_val,
+                                    &mut scratch.masked_gen,
+                                    &mut scratch.queue,
                                     stamp,
                                 );
                             }
                             if let V::Inst(fi) = *uf {
                                 dec_use(
-                                    fi as usize,
-                                    &def_block,
-                                    &pos_in_block,
-                                    blk_id,
-                                    min_pos,
-                                    &is_pure,
-                                    &total_uses,
-                                    &mut rem_gen,
-                                    &mut rem_val,
-                                    &mut masked_gen,
-                                    &mut queue,
+                                    fi,
+                                    &scratch.sorted_insts,
+                                    &scratch.total_uses,
+                                    local_start,
+                                    local_end,
+                                    min_local,
+                                    &mut scratch.rem_gen,
+                                    &mut scratch.rem_val,
+                                    &mut scratch.masked_gen,
+                                    &mut scratch.queue,
                                     stamp,
                                 );
                             }
@@ -966,17 +1100,16 @@ impl Module {
                             for_each_operand(op, |v| {
                                 if let V::Inst(op_id) = v {
                                     dec_use(
-                                        op_id as usize,
-                                        &def_block,
-                                        &pos_in_block,
-                                        blk_id,
-                                        min_pos,
-                                        &is_pure,
-                                        &total_uses,
-                                        &mut rem_gen,
-                                        &mut rem_val,
-                                        &mut masked_gen,
-                                        &mut queue,
+                                        op_id,
+                                        &scratch.sorted_insts,
+                                        &scratch.total_uses,
+                                        local_start,
+                                        local_end,
+                                        min_local,
+                                        &mut scratch.rem_gen,
+                                        &mut scratch.rem_val,
+                                        &mut scratch.masked_gen,
+                                        &mut scratch.queue,
                                         stamp,
                                     );
                                 }
@@ -990,70 +1123,89 @@ impl Module {
                     break;
                 }
 
-                // Commit replacements ONLY for `c`'s own selects (`sel_head[ci]`),
+                // Commit replacements ONLY for `c`'s own selects (`sel_start..sel_end`),
                 // never for stronger descendant predicates in `valid_cs`.
-                // `masked_gen[sid] == stamp` proves `sid` is unobservable when
+                // `masked_gen[bi] == stamp` proves `sid` is unobservable when
                 // `c == false`; since `sid` itself tests `c`, replacing `sid`
                 // with its true arm is exact for both `c == true` and `c == false`.
-                let mut node = sel_head[ci];
-                while node != EMPTY_SLOT {
-                    let (sid, next_node) = blk_sel_nodes[node as usize];
-                    if masked_gen[sid as usize] == stamp
+                for sel_i in sel_start..sel_end {
+                    let sid = scratch.blk_sels[sel_i as usize].2;
+                    let bi = (lookup_sorted_u32(&scratch.sorted_insts, sid)
+                        .expect("select in candidate span")
+                        - local_start) as usize;
+                    if scratch.masked_gen[bi] == stamp
+                        && !scratch.replaced_in_blk[bi]
                         && let Op::Select(_, t, _) = self.insts[sid as usize].op
-                        && replacements[sid as usize].is_none()
                     {
-                        replacements[sid as usize] = Some(t);
-                        replaced_ids.push(sid);
+                        scratch.replaced_in_blk[bi] = true;
+                        scratch.repl_pairs.push((sid, t));
+                        min_repl_id = min_repl_id.min(sid);
+                        max_repl_id = max_repl_id.max(sid);
                     }
-                    node = next_node;
                 }
             }
         }
 
-        if replaced_ids.is_empty() {
+        let r_len = scratch.repl_pairs.len();
+        if r_len == 0 {
             return stats;
         }
+        scratch.repl_pairs.sort_unstable_by_key(|&(sid, _)| sid);
         // Resolve each replacement chain once with path compression so every
-        // operand rewrite below is a single O(1) array lookup (eliminates O(N^2)
-        // prefix walks on chained replacements, including dead instructions).
-        let mut resolved: Vec<Option<V>> = vec![None; n];
-        let mut chain: Vec<u32> = Vec::new();
-        for &start in &replaced_ids {
-            if resolved[start as usize].is_some() {
+        // operand rewrite below is a single O(log R) sorted lookup (eliminates
+        // O(N^2) prefix walks on chained replacements, including dead insts).
+        scratch.resolved.clear();
+        scratch.resolved.resize(r_len, None);
+        scratch.resolve_mark.clear();
+        scratch.resolve_mark.resize(r_len, 0);
+        let mut resolve_stamp = 0u32;
+        for start_idx in 0..r_len {
+            if scratch.resolved[start_idx].is_some() {
                 continue;
             }
-            stamp = stamp.wrapping_add(1);
-            if stamp == 0 {
-                in_valid.fill(0);
-                stamp = 1;
+            resolve_stamp = resolve_stamp.wrapping_add(1);
+            if resolve_stamp == 0 {
+                scratch.resolve_mark.fill(0);
+                resolve_stamp = 1;
             }
-            chain.clear();
-            let mut cur = start;
+            scratch.chain.clear();
+            let mut cur_idx = start_idx;
             let target = loop {
-                if let Some(done) = resolved[cur as usize] {
+                if let Some(done) = scratch.resolved[cur_idx] {
                     break done;
                 }
-                let Some(next) = replacements[cur as usize] else {
-                    break V::Inst(cur);
-                };
-                if in_valid[cur as usize] == stamp {
+                if scratch.resolve_mark[cur_idx] == resolve_stamp {
                     // Defensive cycle break (SSA intra-block chains are acyclic).
-                    break V::Inst(cur);
+                    break V::Inst(scratch.repl_pairs[cur_idx].0);
                 }
-                in_valid[cur as usize] = stamp;
-                chain.push(cur);
+                scratch.resolve_mark[cur_idx] = resolve_stamp;
+                scratch.chain.push(cur_idx as u32);
                 stats.resolve_steps += 1;
-                match next {
-                    V::Inst(nid) => cur = nid,
+                match scratch.repl_pairs[cur_idx].1 {
+                    V::Inst(nid) if nid >= min_repl_id && nid <= max_repl_id => {
+                        if let Ok(next_idx) =
+                            scratch.repl_pairs.binary_search_by_key(&nid, |&(sid, _)| sid)
+                        {
+                            cur_idx = next_idx;
+                        } else {
+                            break V::Inst(nid);
+                        }
+                    }
                     other => break other,
                 }
             };
-            for &id in &chain {
-                resolved[id as usize] = Some(target);
+            for &idx in &scratch.chain {
+                scratch.resolved[idx as usize] = Some(target);
             }
         }
+        let repl_pairs = &scratch.repl_pairs;
+        let resolved = &scratch.resolved;
         let resolve = |v: V| match v {
-            V::Inst(id) => resolved[id as usize].unwrap_or(v),
+            V::Inst(id) if id >= min_repl_id && id <= max_repl_id => repl_pairs
+                .binary_search_by_key(&id, |&(sid, _)| sid)
+                .ok()
+                .and_then(|idx| resolved[idx])
+                .unwrap_or(v),
             _ => v,
         };
         for blk in &self.blocks {
@@ -1071,6 +1223,25 @@ impl Module {
         }
         stats.changed = true;
         stats
+    }
+
+    fn fill_reached(&self, seen: &mut Vec<bool>, stack: &mut Vec<usize>) {
+        seen.clear();
+        seen.resize(self.blocks.len(), false);
+        if self.blocks.is_empty() {
+            return;
+        }
+        stack.clear();
+        stack.push(0);
+        seen[0] = true;
+        while let Some(b) = stack.pop() {
+            for &s in successors(self.blocks[b].term).iter() {
+                if !seen[s] {
+                    seen[s] = true;
+                    stack.push(s);
+                }
+            }
+        }
     }
 
     /// Per function: what a call of it does.
@@ -4946,6 +5117,367 @@ mod tests {
         assert_eq!(st_mb512.walk_steps, 0);
         assert_eq!(st_mb512.resolve_steps, 0);
         assert_eq!(st_mb512.budget_exhausted_blocks, 0);
+    }
+
+    mod test_alloc {
+        use std::alloc::{GlobalAlloc, Layout, System};
+        use std::cell::Cell;
+
+        struct CountingAlloc;
+
+        thread_local! {
+            static TRACKING: Cell<bool> = const { Cell::new(false) };
+            static NET_BYTES: Cell<isize> = const { Cell::new(0) };
+            static PEAK_NET_BYTES: Cell<isize> = const { Cell::new(0) };
+            static GROSS_ALLOC_BYTES: Cell<usize> = const { Cell::new(0) };
+            static TOTAL_ALLOCS: Cell<usize> = const { Cell::new(0) };
+        }
+
+        #[global_allocator]
+        static ALLOC: CountingAlloc = CountingAlloc;
+
+        #[inline]
+        fn record_alloc(size: usize) {
+            let _ = TRACKING.try_with(|t| {
+                if t.get() {
+                    TOTAL_ALLOCS.with(|c| c.set(c.get().saturating_add(1)));
+                    GROSS_ALLOC_BYTES.with(|g| g.set(g.get().saturating_add(size)));
+                    NET_BYTES.with(|net| {
+                        let next = net.get().saturating_add(size as isize);
+                        net.set(next);
+                        PEAK_NET_BYTES.with(|peak| {
+                            if next > peak.get() {
+                                peak.set(next);
+                            }
+                        });
+                    });
+                }
+            });
+        }
+
+        unsafe impl GlobalAlloc for CountingAlloc {
+            unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+                let ptr = unsafe { System.alloc(layout) };
+                if !ptr.is_null() {
+                    record_alloc(layout.size());
+                }
+                ptr
+            }
+
+            unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+                let ptr = unsafe { System.alloc_zeroed(layout) };
+                if !ptr.is_null() {
+                    record_alloc(layout.size());
+                }
+                ptr
+            }
+
+            unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+                let out = unsafe { System.realloc(ptr, layout, new_size) };
+                if !out.is_null() {
+                    let _ = TRACKING.try_with(|t| {
+                        if t.get() {
+                            TOTAL_ALLOCS.with(|c| c.set(c.get().saturating_add(1)));
+                            let old_size = layout.size();
+                            if out == ptr {
+                                // In-place resize: no simultaneous old+new buffer overlap.
+                                GROSS_ALLOC_BYTES.with(|g| {
+                                    g.set(g.get().saturating_add(new_size.saturating_sub(old_size)))
+                                });
+                                NET_BYTES.with(|net| {
+                                    let next = net
+                                        .get()
+                                        .saturating_add(new_size as isize - old_size as isize);
+                                    net.set(next);
+                                    PEAK_NET_BYTES.with(|peak| {
+                                        if next > peak.get() {
+                                            peak.set(next);
+                                        }
+                                    });
+                                });
+                            } else {
+                                // Moved reallocation: old and new buffers overlapped live.
+                                GROSS_ALLOC_BYTES
+                                    .with(|g| g.set(g.get().saturating_add(new_size)));
+                                NET_BYTES.with(|net| {
+                                    let transient = net.get().saturating_add(new_size as isize);
+                                    let next = net
+                                        .get()
+                                        .saturating_add(new_size as isize - old_size as isize);
+                                    net.set(next);
+                                    PEAK_NET_BYTES.with(|peak| {
+                                        let hi = transient.max(next);
+                                        if hi > peak.get() {
+                                            peak.set(hi);
+                                        }
+                                    });
+                                });
+                            }
+                        }
+                    });
+                }
+                out
+            }
+
+            unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+                let _ = TRACKING.try_with(|t| {
+                    if t.get() {
+                        NET_BYTES.with(|net| {
+                            net.set(net.get().saturating_sub(layout.size() as isize));
+                        });
+                    }
+                });
+                unsafe { System.dealloc(ptr, layout) };
+            }
+        }
+
+        pub(super) struct AllocReport {
+            pub peak_live_bytes: usize,
+            pub gross_alloc_bytes: usize,
+            pub total_allocs: usize,
+        }
+
+        pub(super) fn measure<R>(f: impl FnOnce() -> R) -> (R, AllocReport) {
+            struct Reset;
+            impl Drop for Reset {
+                fn drop(&mut self) {
+                    TRACKING.with(|t| t.set(false));
+                }
+            }
+            NET_BYTES.with(|n| n.set(0));
+            PEAK_NET_BYTES.with(|p| p.set(0));
+            GROSS_ALLOC_BYTES.with(|g| g.set(0));
+            TOTAL_ALLOCS.with(|c| c.set(0));
+            TRACKING.with(|t| t.set(true));
+            let _reset = Reset;
+            let out = f();
+            TRACKING.with(|t| t.set(false));
+            let report = AllocReport {
+                peak_live_bytes: PEAK_NET_BYTES.with(|p| p.get().max(0) as usize),
+                gross_alloc_bytes: GROSS_ALLOC_BYTES.with(|g| g.get()),
+                total_allocs: TOTAL_ALLOCS.with(|c| c.get()),
+            };
+            (out, report)
+        }
+    }
+
+    #[test]
+    fn elide_masked_selects_large_module_peak_allocation() {
+        use crate::emit::shader::Shader;
+
+        // Build a synthetic large module with `filler_blocks * insts_per_block`
+        // non-select ALU instructions and one small 2-select candidate pattern.
+        // True thread-local heap allocation measured through `GlobalAlloc` around
+        // `Module::optimise(MASKED_SELECT)` (and incremental delta on `ALL`) must
+        // stay bounded to the tiny candidate span rather than scaling with
+        // `self.insts.len()`.
+        let build_large = |filler_blocks: usize, insts_per_block: usize| -> Shader {
+            let mut s = Shader::new(true);
+            let i32t = s.t.i32;
+            let f32t = s.t.f32;
+            let k0 = s.m.i32(0);
+            let k1 = s.m.i32(1);
+            let k4 = s.m.i32(4);
+            let m1 = s.m.i8(1);
+            let m15 = s.m.i8(15);
+            let iu = s.m.undef(i32t);
+            let fu = s.m.undef(f32t);
+            let h_in = s.root_srv_handle(0);
+            let u = s.root_uav_handle(0);
+            let r = s.op(
+                s.entry,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                s.t.res_ret,
+                139,
+                &[h_in, k0, iu, m15, k4],
+            );
+            let seed_f = s.m.extract(s.entry, r, 0);
+            let mut acc = s.m.cast(s.entry, Cast::Bitcast, seed_f, i32t);
+            let fallback = s.m.extract(s.entry, r, 1);
+            let c = s.m.cmp(s.entry, pred::NE, acc, k0);
+
+            let mut cur_blk = s.entry;
+            for blk_idx in 0..filler_blocks {
+                if blk_idx > 0 {
+                    let next = s.m.new_block();
+                    s.m.terminate(cur_blk, Term::Br(next));
+                    cur_blk = next;
+                }
+                for _ in 0..insts_per_block {
+                    acc = s.m.bin(cur_blk, Bin::Add, acc, k1);
+                }
+            }
+
+            let cand = if filler_blocks > 1 {
+                let b = s.m.new_block();
+                s.m.terminate(cur_blk, Term::Br(b));
+                b
+            } else {
+                cur_blk
+            };
+            let val_f = s.m.cast(cand, Cast::Bitcast, acc, f32t);
+            let one_f = s.m.f32(1.0f32.to_bits());
+            let inner = s.m.select(cand, c, val_f, fallback);
+            let stepped = s.m.bin(cand, Bin::Add, inner, one_f);
+            let outer = s.m.select(cand, c, stepped, fallback);
+            let _ = s.op(
+                cand,
+                "rawBufferStore.f32",
+                Attr::NoUnwind,
+                s.t.void,
+                140,
+                &[u, k0, iu, outer, fu, fu, fu, m1, k4],
+            );
+            s.m.terminate(cand, Term::Ret);
+            s
+        };
+
+        // 1) Multi-block large module through `Module::optimise(MASKED_SELECT)`:
+        //    4x larger module (16k vs 64k instructions) with one small candidate
+        //    block must record identical, tiny peak & gross heap allocation.
+        let mut s16 = build_large(8, 2_048);
+        let mut s64 = build_large(8, 8_192);
+        assert!(s16.m.insts.len() >= 16_384);
+        assert!(s64.m.insts.len() >= 65_536);
+
+        let ((), rep16) = test_alloc::measure(|| s16.m.optimise(MASKED_SELECT));
+        let ((), rep64) = test_alloc::measure(|| s64.m.optimise(MASKED_SELECT));
+        assert_eq!(
+            rep16.peak_live_bytes, rep64.peak_live_bytes,
+            "optimise(MASKED_SELECT) peak live heap must not scale with unrelated module size: 16k={} B vs 64k={} B",
+            rep16.peak_live_bytes, rep64.peak_live_bytes,
+        );
+        assert_eq!(
+            rep16.gross_alloc_bytes, rep64.gross_alloc_bytes,
+            "optimise(MASKED_SELECT) gross allocs must not scale with unrelated module size: 16k={} B vs 64k={} B",
+            rep16.gross_alloc_bytes, rep64.gross_alloc_bytes,
+        );
+        assert!(
+            rep64.peak_live_bytes <= 4 * 1024 && rep64.gross_alloc_bytes <= 8 * 1024,
+            "optimise(MASKED_SELECT) heap usage for 64k-inst module too large: peak={} B gross={} B",
+            rep64.peak_live_bytes, rep64.gross_alloc_bytes,
+        );
+        s64.m.optimise(DEAD);
+        let remaining_s64 = s64
+            .m
+            .blocks
+            .iter()
+            .flat_map(|blk| &blk.body)
+            .filter(|&&id| matches!(s64.m.insts[id as usize].op, Op::Select(..)))
+            .count();
+        assert_eq!(remaining_s64, 1, "inner masked select must be eliminated");
+
+        // 2) Combined production `Module::optimise(ALL)` vs `ALL & !MASKED_SELECT`
+        //    on identical 64k-inst modules: adding `MASKED_SELECT` (including
+        //    retained scratch overlapping `merge` on later rounds) adds <= 8 KiB
+        //    to peak live heap rather than O(N) megabytes. (`gross_alloc_bytes`
+        //    naturally includes the extra DCE/fixpoint pass triggered because
+        //    `MASKED_SELECT` succeeds and marks the inner select dead.)
+        let mut s_all_off = build_large(8, 8_192);
+        let mut s_all_on = build_large(8, 8_192);
+        let ((), rep_all_off) = test_alloc::measure(|| s_all_off.m.optimise(ALL & !MASKED_SELECT));
+        let ((), rep_all_on) = test_alloc::measure(|| s_all_on.m.optimise(ALL));
+        let delta_peak = rep_all_on
+            .peak_live_bytes
+            .saturating_sub(rep_all_off.peak_live_bytes);
+        assert!(
+            delta_peak <= 8 * 1024,
+            "combined ALL peak live heap overhead from MASKED_SELECT too large: peak {}->{} (+{} B)",
+            rep_all_off.peak_live_bytes,
+            rep_all_on.peak_live_bytes,
+            delta_peak,
+        );
+
+        // 3) Single giant block (32k non-select instructions + small tail select
+        //    cluster): span scoping `[first_sel..=last_sel]` keeps real peak &
+        //    gross heap allocation O(1), and reusing the arena on round 2 makes
+        //    zero heap allocations.
+        let mut s_single = build_large(1, 32_768);
+        assert!(s_single.m.insts.len() >= 32_768);
+        let mut scratch = ElideSelectScratch::default();
+        let (st_r1, rep_r1) =
+            test_alloc::measure(|| s_single.m.elide_masked_selects_with_scratch_stats(&mut scratch));
+        assert!(st_r1.changed);
+        assert!(
+            rep_r1.peak_live_bytes <= 4 * 1024 && rep_r1.gross_alloc_bytes <= 8 * 1024,
+            "single-block 32k-inst heap usage too large: peak={} B gross={} B",
+            rep_r1.peak_live_bytes, rep_r1.gross_alloc_bytes,
+        );
+        let (st_r2, rep_r2) =
+            test_alloc::measure(|| s_single.m.elide_masked_selects_with_scratch_stats(&mut scratch));
+        assert!(!st_r2.changed);
+        assert_eq!(
+            rep_r2.total_allocs, 0,
+            "reused scratch arena must perform zero heap allocations on fixpoint round 2 (got {} allocs / peak={} B / gross={} B)",
+            rep_r2.total_allocs, rep_r2.peak_live_bytes, rep_r2.gross_alloc_bytes,
+        );
+        assert_eq!(rep_r2.peak_live_bytes, 0);
+        assert_eq!(rep_r2.gross_alloc_bytes, 0);
+
+        // 4) Shallowest-first descendant cap regression: 63 lower-ID depth-2
+        //    descendants of `c` must NOT crowd out a higher-ID direct depth-1
+        //    child `c_direct = c & p_direct` that guards the sole use of `inner`.
+        let mut s_cap = Shader::new(true);
+        let i32t = s_cap.t.i32;
+        let f32t = s_cap.t.f32;
+        let b = s_cap.entry;
+        let k0 = s_cap.m.i32(0);
+        let k4 = s_cap.m.i32(4);
+        let m1 = s_cap.m.i8(1);
+        let m15 = s_cap.m.i8(15);
+        let iu = s_cap.m.undef(i32t);
+        let fu = s_cap.m.undef(f32t);
+        let h_in = s_cap.root_srv_handle(0);
+        let u = s_cap.root_uav_handle(0);
+        let r = s_cap.op(
+            b,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            s_cap.t.res_ret,
+            139,
+            &[h_in, k0, iu, m15, k4],
+        );
+        let val = s_cap.m.extract(b, r, 0);
+        let fallback = s_cap.m.extract(b, r, 1);
+        let xf = s_cap.m.extract(b, r, 2);
+        let xi = s_cap.m.cast(b, Cast::Bitcast, xf, i32t);
+        let c = s_cap.m.cmp(b, pred::NE, xi, k0);
+        // Intermediate `i1 and` not itself used as a select condition.
+        let k999 = s_cap.m.i32(999);
+        let p_mid = s_cap.m.cmp(b, pred::NE, xi, k999);
+        let mid = s_cap.m.bin(b, Bin::And, c, p_mid);
+        // Create 63 lower-ID depth-2 select predicates (`mid & p_i`) with decoy selects.
+        let mut sink_acc = fallback;
+        for i in 1..=63u32 {
+            let ki = s_cap.m.i32(i);
+            let pi = s_cap.m.cmp(b, pred::NE, xi, ki);
+            let d2 = s_cap.m.bin(b, Bin::And, mid, pi);
+            sink_acc = s_cap.m.select(b, d2, sink_acc, fallback);
+        }
+        // Now create a higher-ID direct depth-1 child `c_direct = c & p_direct`
+        // that guards the sole consumer of `inner = select(c, val, fallback)`.
+        let k1000 = s_cap.m.i32(1000);
+        let p_dir = s_cap.m.cmp(b, pred::NE, xi, k1000);
+        let c_direct = s_cap.m.bin(b, Bin::And, c, p_dir);
+        let inner = s_cap.m.select(b, c, val, fallback);
+        let outer = s_cap.m.select(b, c_direct, inner, sink_acc);
+        let _ = s_cap.op(
+            b,
+            "rawBufferStore.f32",
+            Attr::NoUnwind,
+            s_cap.t.void,
+            140,
+            &[u, k0, iu, outer, fu, fu, fu, m1, k4],
+        );
+        s_cap.m.terminate(b, Term::Ret);
+        let st_cap = s_cap.m.elide_masked_selects_inner();
+        assert!(st_cap.changed, "depth-1 child must not be evicted by 63 depth-2 descendants");
+        let V::Inst(outer_id) = outer else { unreachable!() };
+        assert!(
+            matches!(s_cap.m.insts[outer_id as usize].op, Op::Select(_, t, _) if t == val),
+            "outer select must read `val` directly after inner select elision",
+        );
     }
 
     #[test]

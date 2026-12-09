@@ -13,6 +13,7 @@ use crate::resource::PAGEABLE_IIDS;
 /// Bounded fallback for [`drain_active_signals`] if a slot's thread handle
 /// could not be opened or a thread is suspended during process teardown.
 const REWIND_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
+const E_FAIL: HRESULT = 0x8000_4005_u32 as i32;
 
 /// Cumulative number of D3D12 fence rewinds (`set(new < prev)`) observed across
 /// all fences. Updated only on the cold rewind path (zero hot-path cost).
@@ -443,11 +444,16 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
     S_OK
 }
 /// Moves the fence to `value` and sets the events that waited for it.
-pub(crate) fn set(this: This, value: u64) {
-    set_with_rewind_timeout(this, value, REWIND_DRAIN_TIMEOUT);
+/// Sets the fence to `value` and wakes all reached waiters.
+///
+/// Returns `false` if a rewind (`value < prev`) could not drain an unverified/live
+/// concurrent signal slot within `REWIND_DRAIN_TIMEOUT`; in that fail-closed case
+/// `Fence::value` is left unchanged and no reached/post-signal hooks run.
+pub(crate) fn set(this: This, value: u64) -> bool {
+    set_with_rewind_timeout(this, value, REWIND_DRAIN_TIMEOUT)
 }
 
-fn set_with_rewind_timeout(this: This, value: u64, rewind_timeout: Duration) {
+fn set_with_rewind_timeout(this: This, value: u64, rewind_timeout: Duration) -> bool {
     let fence = fence(this);
     let mut inline = [0usize; 8];
     let mut inline_len = 0usize;
@@ -475,7 +481,7 @@ fn set_with_rewind_timeout(this: This, value: u64, rewind_timeout: Duration) {
             if !drain_active_signals_with_timeout(fence, rewind_timeout) {
                 drop(guard);
                 drop(waiters);
-                return;
+                return false;
             }
             Some(guard)
         } else {
@@ -532,9 +538,14 @@ fn set_with_rewind_timeout(this: This, value: u64, rewind_timeout: Duration) {
     for &event in inline[..inline_len].iter().chain(overflow.iter()) {
         crate::copystat::fence_set(event);
     }
+    true
 }
 pub(crate) extern "system" fn signal(this: This, value: u64) -> HRESULT {
-    set(this, value);
+    if !set(this, value) {
+        return E_FAIL;
+    }
+    #[cfg(test)]
+    test_hooks::on_signal_release_held();
     // A queue may have waited for it: what it held runs now.
     crate::queue::release_held(false, crate::queue::Releaser::Fence);
     S_OK
@@ -575,6 +586,7 @@ mod test_hooks {
         static BEFORE_FAST_SET_EVENT: RefCell<Option<Hook>> = const { RefCell::new(None) };
         static ON_REWIND_DRAIN_WAIT: RefCell<Option<Hook>> = const { RefCell::new(None) };
         static BEFORE_UNLOCKED_SET_SIGNAL: RefCell<Option<Hook>> = const { RefCell::new(None) };
+        static ON_SIGNAL_RELEASE_HELD: RefCell<Option<Hook>> = const { RefCell::new(None) };
     }
 
     pub(super) struct ScopedHook(&'static LocalKey<RefCell<Option<Hook>>>);
@@ -631,6 +643,14 @@ mod test_hooks {
     }
     pub(super) fn before_unlocked_set_signal() {
         fire(&BEFORE_UNLOCKED_SET_SIGNAL);
+    }
+
+    pub(super) fn install_on_signal_release_held(f: impl FnMut() + 'static) -> ScopedHook {
+        install(&ON_SIGNAL_RELEASE_HELD, f)
+    }
+
+    pub(super) fn on_signal_release_held() {
+        fire(&ON_SIGNAL_RELEASE_HELD);
     }
 }
 
@@ -1280,7 +1300,10 @@ mod tests {
         );
 
         let start_set = Instant::now();
-        set_with_rewind_timeout(f.ptr(), 3, Duration::from_millis(20));
+        assert!(
+            !set_with_rewind_timeout(f.ptr(), 3, Duration::from_millis(20)),
+            "rewind fail-closed must return false when drain times out"
+        );
         assert!(
             start_set.elapsed() < Duration::from_secs(1),
             "rewind fail-closed must return promptly"
@@ -1301,6 +1324,58 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|s| !Arc::ptr_eq(s, &pinned));
+    }
+
+    #[test]
+    fn signal_rewind_timeout_fails_closed_without_releasing_held() {
+        // Public COM `signal()` boundary: when a rewind cannot drain an
+        // unverified live signal slot within `REWIND_DRAIN_TIMEOUT`, `signal()`
+        // must fail closed with `E_FAIL`, preserve `Fence::value`, and must
+        // NOT invoke `queue::release_held`.
+        let f = TestFence::new(10);
+        let fence_addr = f.ptr() as usize;
+
+        let pinned = Arc::new(ThreadSlot {
+            active_fence: AtomicUsize::new(fence_addr),
+            thread_handle: 0,
+        });
+        SIGNAL_SLOTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Arc::clone(&pinned));
+
+        let release_held_calls = Arc::new(AtomicUsize::new(0));
+        let calls_hook = Arc::clone(&release_held_calls);
+        let _hook = test_hooks::install_on_signal_release_held(move || {
+            calls_hook.fetch_add(1, Ordering::SeqCst);
+        });
+
+        let hr = signal(f.ptr(), 3);
+        assert_eq!(
+            hr, E_FAIL,
+            "public signal() must return E_FAIL on rewind drain timeout"
+        );
+        assert_eq!(
+            value(f.ptr()),
+            10,
+            "public signal() must keep previous value on rewind drain timeout"
+        );
+        assert_eq!(
+            release_held_calls.load(Ordering::SeqCst),
+            0,
+            "public signal() must not call queue::release_held on fail-closed timeout"
+        );
+        assert_eq!(fence(f.ptr()).rewind_seq.load(Ordering::Acquire) & 1, 0);
+
+        SIGNAL_SLOTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|s| !Arc::ptr_eq(s, &pinned));
+
+        // Once the live slot is cleared, the rewind succeeds cleanly and releases held work.
+        assert_eq!(signal(f.ptr(), 3), S_OK);
+        assert_eq!(value(f.ptr()), 3);
+        assert_eq!(release_held_calls.load(Ordering::SeqCst), 1);
     }
 
     #[test]

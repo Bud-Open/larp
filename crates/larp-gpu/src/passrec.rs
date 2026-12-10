@@ -671,7 +671,7 @@ pub(crate) fn before(
         }
         if waited {
             // The copies' reads done before the execution may write the bytes.
-            crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
+            crate::barriers::wait(list, crate::barriers::Wait::BufferCopyAfter);
         }
         if textures {
             let mut inputs: Vec<(Arc<crate::resource::HostTexture>, String, usize)> = Vec::new();
@@ -944,8 +944,10 @@ fn texture(
     // SAFETY: an open list; live resources; the destination range is the
     // copy's own (`alloc`), the box inside the subresource.
     unsafe {
-        if let Some([read, _]) = &moved {
-            crate::barriers::record_textures(l, std::slice::from_ref(read));
+        if let Some([read, _]) = &moved
+            && !crate::barriers::record_textures(l, std::slice::from_ref(read))
+        {
+            return copy;
         }
         let to = D3D12_TEXTURE_COPY_LOCATION {
             pResource: std::mem::transmute_copy(&into),
@@ -959,8 +961,10 @@ fn texture(
         };
         let source_box = if whole { None } else { Some(&boxed as *const D3D12_BOX) };
         l.CopyTextureRegion(&to, 0, 0, 0, &from, source_box);
-        if let Some([_, back]) = &moved {
-            crate::barriers::record_textures(l, std::slice::from_ref(back));
+        if let Some([_, back]) = &moved
+            && !crate::barriers::record_textures(l, std::slice::from_ref(back))
+        {
+            return copy;
         }
     }
     add(at::COPIES, 1);

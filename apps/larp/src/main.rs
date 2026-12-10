@@ -20,12 +20,35 @@ mod run;
 mod shader;
 mod subrender;
 mod translate;
+mod weather;
 mod ziplogs;
 
 use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
+
+/// The process's allocator: mimalloc v3 (bundled by the `mimalloc` crate),
+/// whose per-thread heaps keep workers and recording threads from queueing on
+/// the system heap's locks (#2100).
+#[cfg(not(feature = "diagnostics"))]
+#[global_allocator]
+static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+#[cfg(feature = "diagnostics")]
+#[global_allocator]
+static HEAP: larp_gpu::Counting<mimalloc::MiMalloc> = larp_gpu::Counting(mimalloc::MiMalloc);
+
+#[cfg(windows)]
+const MI_OPTION_PURGE_DELAY: i32 = 15;
+#[cfg(windows)]
+const MI_OPTION_PAGE_COMMIT_ON_DEMAND: i32 = 40;
+
+#[cfg(windows)]
+unsafe extern "C" {
+    // Enum IDs in the bundled mimalloc v3 static library.
+    fn mi_option_set_default(option: i32, value: std::ffi::c_long);
+}
 
 #[derive(Parser)]
 #[command(
@@ -167,6 +190,12 @@ enum Console {
 }
 
 fn main() -> Result<()> {
+    #[cfg(windows)]
+    // SAFETY: updates mimalloc's default option table; `MIMALLOC_*` env vars still override.
+    unsafe {
+        mi_option_set_default(MI_OPTION_PURGE_DELAY, 200);
+        mi_option_set_default(MI_OPTION_PAGE_COMMIT_ON_DEMAND, 1);
+    }
     larp_core::logging::init();
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();

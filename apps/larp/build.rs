@@ -26,6 +26,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::SystemTime;
 
+#[path = "build_support/shader_defines.rs"]
+mod shader_defines;
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
@@ -93,10 +96,14 @@ fn dxc() -> PathBuf {
 
 /// One file compiled; written beside the output and renamed, so a reader
 /// never sees half a file, and on failure the old output stays.
-fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str) -> Result<(), String> {
+fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, defines: &[&str]) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
-    let run = Command::new(dxc)
-        .args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect"])
+    let mut command = Command::new(dxc);
+    command.args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect"]);
+    for def in defines {
+        command.arg(def);
+    }
+    let run = command
         .arg(from)
         .arg("-Fo")
         .arg(&part)
@@ -108,14 +115,43 @@ fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str) -> Result<(), Stri
     std::fs::rename(&part, to).map_err(|e| format!("{}: {e}", to.display()))
 }
 
+/// How many dxc runs go at once. Large sources need no serial pass: dxc peaks
+/// near 260 MB on the largest source, so the default four workers stay near
+/// 1 GB. Override with `LARP_DXC_JOBS` (1..=16).
+fn parallel_jobs() -> usize {
+    if let Ok(val) = std::env::var("LARP_DXC_JOBS")
+        && let Ok(n) = val.trim().parse::<usize>()
+    {
+        return n.clamp(1, 16);
+    }
+    std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1)
+        .clamp(1, 4)
+}
+
 fn replacements() {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
     let shaders = repo.join("shaders");
     let sources = shaders.join("replace");
     let out = repo.join("target").join("shader-replace");
+    let stamp = out.with_extension("defines");
+    let defines = shader_defines::defines(std::env::var_os("CARGO_FEATURE_DIAGNOSTICS").is_some());
+    let defines_stamp = shader_defines::stamp(&defines);
+    let previous = std::fs::read_to_string(&stamp).ok();
+    let same_defines = shader_defines::same(&defines, previous.as_deref());
+    if !same_defines {
+        let _ = std::fs::remove_file(&stamp);
+    }
     println!("cargo:rerun-if-changed={}", shaders.display());
     println!("cargo:rerun-if-changed={}", out.display());
+    println!("cargo:rerun-if-changed={}", stamp.display());
     println!("cargo:rerun-if-env-changed=DXC");
+    println!("cargo:rerun-if-env-changed=LARP_DXC_JOBS");
+    println!("cargo:rerun-if-env-changed=CARGO_FEATURE_DIAGNOSTICS");
     let Ok(entries) = std::fs::read_dir(&sources) else {
         return;
     };
@@ -124,7 +160,7 @@ fn replacements() {
     std::fs::create_dir_all(&out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
     let mut include = None;
     newest_include(&shaders, &mut include);
-    let mut compiler: Option<PathBuf> = None;
+    let mut jobs: Vec<(&Path, PathBuf, &'static str)> = Vec::new();
     let mut failed: Vec<String> = Vec::new();
     for path in &files {
         let (Some(name), Some(kind)) =
@@ -150,12 +186,40 @@ fn replacements() {
             continue;
         }
         let to = out.join(format!("{name}.dxil"));
-        if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
+        if same_defines && modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
             continue;
         }
-        if let Err(e) = compile(compiler.get_or_insert_with(dxc), path, &to, profile) {
-            failed.push(e);
-        }
+        jobs.push((path.as_path(), to, profile));
+    }
+    if !jobs.is_empty() {
+        let compiler = dxc();
+        // Every job runs in the pool (see `parallel_jobs`), largest first, so
+        // the longest compiles never start last and run alone.
+        jobs.sort_by_cached_key(|(from, ..)| std::cmp::Reverse(std::fs::metadata(from).map_or(0, |m| m.len())));
+        let workers = parallel_jobs().min(jobs.len());
+        let next = AtomicUsize::new(0);
+        let compile_failed = Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| {
+                    loop {
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(&(from, ref to, profile)) = jobs.get(index) else {
+                            break;
+                        };
+                        if let Err(e) = compile(&compiler, from, to, profile, &defines) {
+                            compile_failed.lock().unwrap().push((index, e));
+                        }
+                    }
+                });
+            }
+        });
+        let mut compile_failed = compile_failed.into_inner().unwrap();
+        compile_failed.sort_by_key(|(index, _)| *index);
+        failed.extend(compile_failed.into_iter().map(|(_, e)| e));
     }
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
+    if !same_defines {
+        std::fs::write(&stamp, &defines_stamp).unwrap_or_else(|e| panic!("{}: {e}", stamp.display()));
+    }
 }

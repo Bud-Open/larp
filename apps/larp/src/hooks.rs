@@ -2,7 +2,126 @@
 //! the build is `larp_game::hooks`, the detours are the loader's, and
 //! what a hook learns goes to the graphics side.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+static FENCE_WAIT_ORIG: AtomicUsize = AtomicUsize::new(0);
+static DEFAULT_COMPARE: AtomicUsize = AtomicUsize::new(0);
+static FALLBACKS: AtomicU64 = AtomicU64::new(0);
+static FAST_HITS: AtomicU64 = AtomicU64::new(0);
+static SPIN_HITS: AtomicU64 = AtomicU64::new(0);
+static WAKE_HITS: AtomicU64 = AtomicU64::new(0);
+static TIMEOUT_HITS: AtomicU64 = AtomicU64::new(0);
+static TIMEOUTS: AtomicU64 = AtomicU64::new(0);
+
+/// Installs the native fence wait on the supported retail build unless disabled via LARP_OPT_FENCE_WAIT=0.
+pub fn fence_wait(blake3_hex: &str, base: usize) {
+    if !larp_hle::opt_fence_wait() {
+        return;
+    }
+    let Some(hook) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.fence_wait) else {
+        tracing::debug!("hook: fence wait is unavailable for this build");
+        return;
+    };
+    DEFAULT_COMPARE.store(base + hook.default_compare, Ordering::Relaxed);
+    let f = hook.wait;
+    // SAFETY: this build's entry and signature are known, and the title
+    // has not started yet.
+    match unsafe {
+        larp_loader::detour(
+            base + f.rva, f.entry, f.rip_relative, fence_wait_detour as *const () as usize, &FENCE_WAIT_ORIG,
+        )
+    } {
+        Ok(()) => tracing::info!("hook: installed title fence wait"),
+        Err(error) => tracing::warn!(%error, "hook: could not install title fence wait"),
+    }
+}
+
+#[repr(C)]
+struct FenceDesc {
+    context: usize,
+    compare: usize,
+}
+
+fn fence_reached(observed: u64, expected: u64) -> bool {
+    observed.wrapping_sub(expected) & 0x0080_0000_0000_0000 == 0
+}
+
+extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *const FenceDesc, mode: u8) {
+    let fallback = || {
+        FALLBACKS.fetch_add(1, Ordering::Relaxed);
+        type Original = extern "system" fn(*const c_void, u64, *const FenceDesc, u8);
+        // SAFETY: the installed detour saved the original with this ABI.
+        let original: Original = unsafe { std::mem::transmute(FENCE_WAIT_ORIG.load(Ordering::Acquire)) };
+        original(obj, expected, desc, mode);
+    };
+    if obj.is_null() || desc.is_null() {
+        return fallback();
+    }
+    // SAFETY: the title passes a live descriptor for this call.
+    let desc = unsafe { &*desc };
+    if desc.context != 0 || desc.compare != DEFAULT_COMPARE.load(Ordering::Relaxed) {
+        return fallback();
+    }
+    type Address = extern "system" fn(*const c_void) -> u64;
+    // SAFETY: the title's live fence object has an address method at slot 12.
+    let get_address: Address = unsafe {
+        let vtable = *obj.cast::<*const usize>();
+        std::mem::transmute(*vtable.add(0x60 / size_of::<usize>()))
+    };
+    let addr = get_address(obj);
+    if addr == 0 || addr & 7 != 0 {
+        return fallback();
+    }
+    // SAFETY: the fence owns this aligned qword throughout the call.
+    let value = unsafe { &*(addr as *const AtomicU64) };
+    let mut observed = value.load(Ordering::Acquire);
+    if observed == u64::MAX {
+        return fallback();
+    }
+    if fence_reached(observed, expected) {
+        FAST_HITS.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    for _ in 0..64 {
+        std::hint::spin_loop();
+        observed = value.load(Ordering::Acquire);
+        if observed == u64::MAX {
+            return fallback();
+        }
+        if fence_reached(observed, expected) {
+            SPIN_HITS.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+    }
+    loop {
+        // SAFETY: `addr` is an aligned live fence qword and `observed` is a local u64.
+        let woken = unsafe { larp_hle::wait_on_address(addr as *const c_void, (&raw const observed).cast(), 8, 1) };
+        observed = value.load(Ordering::Acquire);
+        if observed == u64::MAX {
+            return fallback();
+        }
+        if fence_reached(observed, expected) {
+            let hit = if woken { &WAKE_HITS } else { &TIMEOUT_HITS };
+            let hits = hit.fetch_add(1, Ordering::Relaxed) + 1;
+            if hits == 1 || (hits >= 64 && hits.is_power_of_two()) || hits.is_multiple_of(4096) {
+                tracing::info!(
+                    fast_hits = FAST_HITS.load(Ordering::Relaxed),
+                    spin_hits = SPIN_HITS.load(Ordering::Relaxed),
+                    wake_hits = WAKE_HITS.load(Ordering::Relaxed),
+                    timeout_hits = TIMEOUT_HITS.load(Ordering::Relaxed),
+                    timeouts = TIMEOUTS.load(Ordering::Relaxed),
+                    fallbacks = FALLBACKS.load(Ordering::Relaxed),
+                    "hook: title fence wait counters"
+                );
+            }
+            return;
+        }
+        if !woken {
+            TIMEOUTS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
 
 /// Patches the title's constant buffer uploads in the image at `base` to
 /// allocate on 256 bytes of the transient pool, if it is a build we have
@@ -39,6 +158,70 @@ pub fn constant_uploads(blake3_hex: &str, base: usize) {
     );
 }
 
+/// Whether the title is in its mode without an audio output, as the last
+/// [`audio_output_mode`] saw it.
+static AUDIO_NO_OUTPUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Entered at `aud_engine_set_no_output_q(engine, on)`: says when the title
+/// gives up on an audio output, and when it has one again after that.
+unsafe extern "C" fn audio_output_mode(regs: *mut larp_loader::callhook::Regs) {
+    // SAFETY: the thunk passes its saved registers.
+    let on = unsafe { (*regs).rdx } & 0xFF != 0;
+    let was = AUDIO_NO_OUTPUT.swap(on, Ordering::Relaxed);
+    if on && !was {
+        tracing::warn!(
+            "audio: the title found no audio output it could use and runs without sound (it may stay silent until the playback device changes or the game restarts)"
+        );
+    } else if !on && was {
+        tracing::info!("audio: the title has an output again");
+    }
+}
+
+/// Points the early return of the title's audio mix, taken when it has no
+/// output stream, at the function's own exit that gives the stream
+/// manager's lock back, and says when the title runs without an output
+/// (`larp_game::hooks::AudioMixUnlock`), if it is a build we have them
+/// for. Without the first, once the title's setup of the playback device
+/// has failed the audio thread waits for the lock forever and the title
+/// breaks when an effect command buffer is full. Call before the title
+/// runs.
+pub fn audio_mix_unlock(blake3_hex: &str, base: usize) {
+    let Some(p) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.audio_mix_unlock.as_ref()) else {
+        tracing::warn!(
+            "hook: none for this build (audio mix lock): without a playback device the title's audio stalls and it breaks"
+        );
+        return;
+    };
+    let f = &p.no_output;
+    // SAFETY: the table is for this exact image (its hash), mapped at
+    // `base`, and no title code runs yet; `hook_entry` checks the prologue,
+    // which is whole instructions without a relative operand.
+    if let Err(e) = unsafe { larp_loader::callhook::hook_entry(base + f.rva, f.entry, audio_output_mode) } {
+        tracing::warn!("hook: audio output mode not watched: {e}");
+    }
+    // SAFETY: the table is for this exact image (its hash), mapped at
+    // `base`; a read of its code.
+    let tail = unsafe { std::slice::from_raw_parts((base + p.tail) as *const u8, p.tail_bytes.len()) };
+    if tail != p.tail_bytes {
+        tracing::warn!(
+            "hook: audio mix lock not patched: the unlocking exit at title+{:#x} is {tail:02x?}, expected {:02x?}",
+            p.tail,
+            p.tail_bytes
+        );
+        return;
+    }
+    let Some(new) = p.patched() else {
+        tracing::warn!("hook: audio mix lock not patched: the unlocking exit is out of a jump's reach");
+        return;
+    };
+    // SAFETY: as above, and no title code runs yet; a `je rel32` becomes
+    // one of the same length to another exit of the same function.
+    match unsafe { larp_loader::patch(base + p.rva, &p.bytes, &new) } {
+        Ok(()) => tracing::debug!("hook: the audio mix gives the stream lock back when it has no output stream"),
+        Err(e) => tracing::warn!("hook: audio mix lock at title+{:#x} not patched: {e}", p.rva),
+    }
+}
+
 /// Computes the 2 MiB-aligned UI memory pool size for two 3840x2160 legacy UI
 /// surfaces plus two `w x h` RGBA8 64 KiB-tiled (`SW_64KB_D_X`, 128x128 px/tile)
 /// UI targets. The title asserts at `+0x247AF2D` that at most `0x1FFFFF` bytes
@@ -51,11 +234,12 @@ pub fn ui_pool_bytes_for(w: u32, h: u32) -> u32 {
     total.next_multiple_of(2 << 20) as u32
 }
 
+const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+
 /// Patches the Series X (`+0x247AD4A`) and Series S (`+0x247AD45`) UI memory
 /// pool sizes in the retail build when a custom output resolution is requested,
 /// preventing the `+0x247AF2D` (`exit -2147483645`) assert at `System Init`.
 pub fn ui_pool_for_resolution(blake3_hex: &str, base: usize, series_s: bool, (w, h): (u32, u32)) {
-    const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
     const UI_POOL_X: usize = 0x0247_AD4A; // mov ecx, 0x04000000 (64 MiB)
     const UI_POOL_S: usize = 0x0247_AD45; // mov eax, 0x05200000 (82 MiB)
     if blake3_hex != RETAIL_BUILD {
@@ -97,6 +281,54 @@ pub fn ui_pool_for_resolution(blake3_hex: &str, base: usize, series_s: bool, (w,
         Err(e) => {
             tracing::warn!("hook: UI pool at title+{rva:#x} not patched: {e}");
         }
+    }
+}
+
+/// Lets the retail build's per-object tint lookup (`+0x50EB750`) give up
+/// when the object is not in the table. The title probes the table's
+/// 16-slot groups until it finds the key and never stops at an empty slot,
+/// so a missing key spins its render worker forever and no frame begins
+/// again. That happens when an object is still in a view's draw list after
+/// its entry was removed, as when the house repairs task completes. The
+/// probe's step to the next group (`+0x50EB9D1`) jumps to int3 padding
+/// (`+0x55E824D`), which returns through the function's own exit
+/// (`+0x50EB910`) if the group has an empty slot and steps on otherwise.
+/// The object then draws without its tint. Call before the title runs.
+pub fn tint_lookup_exit(blake3_hex: &str, base: usize) {
+    const STEP: usize = 0x050E_B9D1;
+    const CAVE: usize = 0x055E_824D;
+    const EXIT: usize = 0x050E_B910;
+    const LOOP: usize = 0x050E_B80F;
+    if blake3_hex != RETAIL_BUILD {
+        return;
+    }
+    let rel = |from_end: usize, to: usize| ((to as i64 - from_end as i64) as i32).to_le_bytes();
+    let mut cave = vec![
+        0x4C, 0x8D, 0x1C, 0xC0, // lea r11, [rax + rax*8]
+        0x49, 0xC1, 0xE3, 0x04, // shl r11, 4
+        0xC4, 0xA1, 0x7A, 0x6F, 0x0C, 0x1A, // vmovdqu xmm1, [rdx + r11]
+        0xC5, 0x79, 0xD7, 0xD9, // vpmovmskb r11d, xmm1: one bit per empty (0x80) slot
+        0x45, 0x85, 0xDB, // test r11d, r11d
+        0x0F, 0x85, // jne EXIT
+    ];
+    cave.extend(rel(CAVE + cave.len() + 4, EXIT));
+    cave.extend([0xFF, 0xC0, 0xE9]); // inc eax; jmp LOOP
+    cave.extend(rel(CAVE + cave.len() + 4, LOOP));
+    let padding = vec![0xCC; cave.len()];
+    let mut step = vec![0xE9];
+    step.extend(rel(STEP + 5, CAVE));
+    step.extend([0x90, 0x90]);
+    let stock_step = [0xFF, 0xC0, 0xE9, 0x37, 0xFE, 0xFF, 0xFF]; // inc eax; jmp LOOP
+    // SAFETY: verified retail build hash, and no title code runs yet; both
+    // writes check the exact stock bytes first, and the padding is written
+    // before the jump into it.
+    let placed = unsafe {
+        larp_loader::patch(base + CAVE, &padding, &cave)
+            .and_then(|()| larp_loader::patch(base + STEP, &stock_step, &step))
+    };
+    match placed {
+        Ok(()) => tracing::info!("hook: tint lookup returns on a missing key"),
+        Err(e) => tracing::warn!("hook: tint lookup not patched: {e}"),
     }
 }
 
@@ -286,6 +518,193 @@ pub fn capacities(blake3_hex: &str, base: usize) {
         ALIAS_PAGES as usize >> 4,
         c.alias_pages.len()
     );
+}
+
+/// `sub_140BC0380(this, size, slot)` as it was.
+static SLOT_ENSURE_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+/// The allocator's recursive critical section, as the image has it: the
+/// object, the lock and the unlock.
+static ALLOCATOR_LOCK_OBJECT: AtomicUsize = AtomicUsize::new(0);
+static ALLOCATOR_LOCK: AtomicUsize = AtomicUsize::new(0);
+static ALLOCATOR_UNLOCK: AtomicUsize = AtomicUsize::new(0);
+/// The allocator's capacity, watermark and two list heads, and whether the
+/// one-shot log of them has run.
+static RANGE_GLOBALS: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
+static RANGE_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The slot ensure's arguments and result, and the lock's one argument.
+type SlotEnsureFn = unsafe extern "system" fn(usize, u32, usize) -> usize;
+type LockFn = unsafe extern "system" fn(usize);
+
+/// Says once what the allocator's globals hold: the node array's capacity,
+/// the free-range watermark and the two reserved list heads, and whether the
+/// heads are the init's adjacent top pair (values `capacity-2`/`capacity-1`,
+/// one apart, as the init at `+0x5BA9270` sets them — the globals themselves
+/// sit two bytes apart, `0x908f030`/`0x908f032`). That is what makes the
+/// free-node patch's `jbe` exactly the out-of-range half rather than a
+/// guess (issue #395, S2 §2.2).
+fn range_geometry_once() {
+    if RANGE_LOGGED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    // SAFETY: the title's four globals in its mapped image, read as the title
+    // writes them (a u32 and three u16); this is a diagnostic of values the
+    // allocator keeps for the run.
+    let (capacity, watermark, head_a, head_b) = unsafe {
+        (
+            (RANGE_GLOBALS[0].load(Ordering::Relaxed) as *const u32).read_volatile(),
+            (RANGE_GLOBALS[1].load(Ordering::Relaxed) as *const u16).read_volatile(),
+            (RANGE_GLOBALS[2].load(Ordering::Relaxed) as *const u16).read_volatile(),
+            (RANGE_GLOBALS[3].load(Ordering::Relaxed) as *const u16).read_volatile(),
+        )
+    };
+    tracing::info!(
+        capacity,
+        watermark,
+        head_a,
+        head_b,
+        "hook: range allocator's nodes, watermark, heads (heads adjacent, capacity-2/capacity-1: {})",
+        head_a.wrapping_add(1) == head_b
+    );
+}
+
+/// In place of `sub_140BC0380`: the slot's A and B sizes are read, the four
+/// free/alloc helpers are called and the tail call runs as one step under the
+/// allocator's own lock, so two workers cannot both pass the size test on one
+/// slot and overwrite a live node (issue #395: a list cycle a walker spins on,
+/// or a dangling -1 link whose merge writes 20 bytes times 0xFFFFFFFF past the
+/// array). The helpers take the same object and it is recursive (the lock at
+/// `+0x4B40` counts its owner's re-entries), so their own lock/unlock nest.
+unsafe extern "system" fn slot_ensure_locked(this: usize, size: u32, slot: usize) -> usize {
+    // SAFETY: all three are stored before the detour is placed and never change.
+    let (lock, unlock, original) = unsafe {
+        (
+            std::mem::transmute::<usize, LockFn>(ALLOCATOR_LOCK.load(Ordering::Relaxed)),
+            std::mem::transmute::<usize, LockFn>(ALLOCATOR_UNLOCK.load(Ordering::Relaxed)),
+            std::mem::transmute::<usize, SlotEnsureFn>(SLOT_ENSURE_ORIGINAL.load(Ordering::Acquire)),
+        )
+    };
+    let object = ALLOCATOR_LOCK_OBJECT.load(Ordering::Relaxed);
+    range_geometry_once();
+    // SAFETY: the allocator's own object and entry points, and the body as it
+    // was with its own arguments.
+    unsafe {
+        lock(object);
+        let out = original(this, size, slot);
+        unlock(object);
+        out
+    }
+}
+
+/// Wraps the title's 16-bit range allocator's slot ensure in the allocator's
+/// own lock and makes its free-node check reject the -1 link, in the image at
+/// `base`, if it is a build we have them for
+/// (`larp_game::hooks::RangeAllocator`). Without the first, two workers can
+/// both pass the slot size test and overwrite a live node: the free lists take
+/// a cycle (a walker spins for good) or a link becomes -1 (the merge scales it
+/// by the node's 20 bytes and writes far outside the array). Without the
+/// second, `is_free_node(-1)` is true and the "mint a node" path hands -1 to
+/// that merge. Call before the title runs.
+///
+/// Ported from Victory-xmem's `crates/victory-loader/src/range_allocator.rs`
+/// (upstream PR #466, by vMohammad24, GPL-3.0-or-later; ported 2026-12-06):
+/// the same two fixes at the same three RVAs, with `larp_loader::detour`
+/// building the relay, the copy of the displaced prologue and the jump back,
+/// so no page is written executable and writable at once and no hand-written
+/// trampoline is needed.
+pub fn range_allocator(blake3_hex: &str, base: usize) {
+    const WITHOUT: &str = "#395's hang and its -1 crash are not fixed";
+    let Some(r) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.range_allocator.as_ref()) else {
+        tracing::warn!("hook: none for this build (range allocator): {WITHOUT}");
+        return;
+    };
+    for (slot, rva) in RANGE_GLOBALS.iter().zip([r.capacity, r.watermark, r.head_a, r.head_b]) {
+        slot.store(base + rva, Ordering::Relaxed);
+    }
+    ALLOCATOR_LOCK_OBJECT.store(base + r.lock_object, Ordering::Relaxed);
+    ALLOCATOR_LOCK.store(base + r.lock, Ordering::Relaxed);
+    ALLOCATOR_UNLOCK.store(base + r.unlock, Ordering::Relaxed);
+    let f = &r.slot_ensure;
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`;
+    // the entry bytes are whole instructions with no rip-relative operand and
+    // no branch into them, and no title code runs yet.
+    match unsafe {
+        larp_loader::detour(
+            base + f.rva,
+            f.entry,
+            f.rip_relative,
+            slot_ensure_locked as *const () as usize,
+            &SLOT_ENSURE_ORIGINAL,
+        )
+    } {
+        Ok(()) => tracing::info!(
+            site = format_args!("{:#x}", f.rva),
+            "hook: range allocator's slot ensure runs under the allocator's lock (the race between workers is gone)"
+        ),
+        Err(e) => tracing::warn!(
+            "hook: range allocator's slot ensure at title+{:#x} not placed: {e}; {WITHOUT}",
+            f.rva
+        ),
+    }
+    let p = &r.is_free_node_head;
+    // SAFETY: as above; the patch replaces bytes it compares first with as many.
+    match unsafe { larp_loader::patch(base + p.rva, p.old, p.new) } {
+        Ok(()) => tracing::info!(
+            site = format_args!("{:#x}", p.rva),
+            "hook: range allocator's free-node check rejects the -1 link (the merge's wild write is unreachable from there)"
+        ),
+        Err(e) => tracing::warn!(
+            "hook: range allocator's free-node check at title+{:#x} not patched: {e}; {WITHOUT}",
+            p.rva
+        ),
+    }
+}
+
+#[cfg(test)]
+mod range_allocator_tests {
+    use super::RETAIL_BUILD;
+
+    fn range_allocator() -> larp_game::hooks::RangeAllocator {
+        larp_game::hooks::hooks(RETAIL_BUILD).and_then(|h| h.range_allocator).expect("the build's entry")
+    }
+
+    /// The free-node patch changes one byte of the check, `je` to `jbe`: same
+    /// length, same target, so the free set only ever narrows (issue #395).
+    #[test]
+    fn the_free_node_check_rejects_the_negative_index() {
+        let p = range_allocator().is_free_node_head;
+        assert_eq!(p.old.len(), p.new.len());
+        assert_eq!(p.old[7], 0x74, "je short");
+        assert_eq!(p.new[7], 0x76, "jbe short");
+        assert_eq!(&p.old[..7], &p.new[..7], "the compare is as it was");
+        assert_eq!(p.old[8], p.new[8], "the same target");
+        assert_eq!(p.old.iter().zip(p.new).filter(|(old, new)| old != new).count(), 1);
+    }
+
+    /// The slot ensure's prologue is whole instructions that fit a detour's
+    /// displacement (5 to 19 bytes) and hold no RIP-relative operand, so the
+    /// detour can move it to its copy (`larp_loader::detour`).
+    #[test]
+    fn the_slot_ensure_prologue_fits_a_detour() {
+        let f = range_allocator().slot_ensure;
+        assert_eq!(f.entry.len(), 15);
+        assert!((5..=19).contains(&f.entry.len()));
+        assert!(f.rip_relative.is_empty());
+    }
+
+    /// The allocator's globals sit where the init reads and writes them: the
+    /// capacity's dword, then the watermark and the two heads as u16s. The
+    /// globals sit two bytes apart (`+0x14`/`+0x16` from the capacity's
+    /// RVA); their VALUES are `capacity-2`/`capacity-1`, adjacent, which is
+    /// what `jbe` relies on.
+    #[test]
+    fn the_allocator_geometry_is_the_one_the_init_sets() {
+        let r = range_allocator();
+        assert_eq!(r.watermark, r.capacity + 0x12);
+        assert_eq!(r.head_a, r.capacity + 0x14);
+        assert_eq!(r.head_b, r.capacity + 0x16);
+        assert_eq!(r.head_b - r.head_a, 2);
+    }
 }
 
 /// The title's functions as they were, for the detours below, and where
@@ -1996,6 +2415,31 @@ pub fn first_person(blake3_hex: &str, base: usize) {
     }
 }
 
+/// From SAS CNF LARP LAUNCHER 1.4.2 (SASKOMANDO, GPL-3.0, 3c3ed03):
+/// takes out the title's limit on the camera's turn between two frames,
+/// which made the motion vectors of fast turns far too short
+/// (`larp_game::hooks::Hooks::turn_limit`; `LARP_TURN_LIMIT=1` leaves it).
+/// Call before the title runs.
+pub fn turn_limit(blake3_hex: &str, base: usize) {
+    let Some(l) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.turn_limit) else {
+        tracing::warn!("hook: none for this build (turn limit): the motion vectors of fast turns stay short");
+        return;
+    };
+    if std::env::var_os("LARP_TURN_LIMIT").is_some_and(|v| v == "1") {
+        tracing::info!("hook: the title's limit on the camera's turn between frames is left (LARP_TURN_LIMIT)");
+        return;
+    }
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title
+    // code runs yet; the bytes are checked before they are changed.
+    match unsafe { larp_loader::patch(base + l.rva, l.old, l.new) } {
+        Ok(()) => tracing::info!("hook: motion vectors follow the camera through fast turns (title+{:#x})", l.rva),
+        Err(e) => tracing::warn!(
+            "hook: the turn limit at title+{:#x} not patched: {e}; the motion vectors of fast turns stay short",
+            l.rva
+        ),
+    }
+}
+
 /// Mip streaming's decisions as they were, for the diagnostics counts
 /// (`larp_gpu::texevents::mips`): add entry, eligible, lower caps,
 /// records' expiry, handle release, record init, owner band (the swap-in's
@@ -2378,5 +2822,152 @@ pub fn speech(blake3_hex: &str, base: usize) {
             Ok(()) => tracing::debug!("hook: {name} at title+{:#x} (speech lines)", f.rva),
             Err(e) => tracing::warn!("hook: {name} at title+{:#x} not placed: {e} (speech lines)", f.rva),
         }
+    }
+}
+
+static POOL_COALESCE_BASE: AtomicUsize = AtomicUsize::new(0);
+
+#[repr(C)]
+struct PoolNode {
+    prev: i16,
+    next: i16,
+    f04: i16,
+    f06: u16,
+    f08: u32,
+    size: u32,
+    f10: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<PoolNode>() == 20);
+
+/// Safe replacement for `title+0xad52f0` (`RETAIL_BUILD`): mirrors the
+/// 20-byte doubly-linked pool coalesce routine while guarding against `-1`
+/// (`0xffff`) sentinel node indices before indexing `nodes`, preventing
+/// zero-extended 32-bit OOB writes (crash `title+0xad533c`).
+unsafe fn coalesce_nodes(nodes: *mut PoolNode, limit: u16, cx: u16, dx: u16) {
+    if nodes.is_null() {
+        return;
+    }
+    // SAFETY: caller guarantees `cx` and `dx` are valid indices in `nodes`.
+    let r9 = unsafe { nodes.add(cx as usize) };
+    let r8 = unsafe { nodes.add(dx as usize) };
+    if limit > cx {
+        unsafe {
+            (*r8).size = (*r8).size.wrapping_add((*r9).size);
+            (*r8).f08 = (*r9).f08;
+            (*r9).size = 0;
+            let next = (*r9).next;
+            (*r8).next = next;
+            if next >= 0 {
+                (*nodes.add(next as usize)).prev = dx as i16;
+            }
+            r9.cast::<u64>().write_unaligned(u64::MAX);
+        }
+    } else {
+        unsafe {
+            (*r9).size = (*r9).size.wrapping_add((*r8).size);
+            (*r8).size = 0;
+            let prev = (*r8).prev;
+            (*r9).prev = prev;
+            if prev >= 0 {
+                (*nodes.add(prev as usize)).next = cx as i16;
+            }
+            if limit <= dx {
+                let f04 = (*r8).f04;
+                (*r9).f04 = f04;
+                if f04 >= 0 {
+                    (*nodes.add(f04 as usize)).f06 = cx;
+                }
+            }
+            r8.cast::<u64>().write_unaligned(u64::MAX);
+        }
+    }
+}
+
+extern "system" fn safe_pool_coalesce(cx: u16, dx: u16) {
+    let base = POOL_COALESCE_BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return;
+    }
+    // SAFETY: `RETAIL_BUILD` globals at `base + 0x908f020` and `base + 0x908f02e`.
+    unsafe {
+        let nodes = (base + 0x908f020) as *const *mut PoolNode;
+        let limit = (base + 0x908f02e) as *const u16;
+        coalesce_nodes(nodes.read(), limit.read(), cx, dx);
+    }
+}
+
+/// Guards `title+0xad52f0` on `RETAIL_BUILD` against `-1` sentinel OOB writes
+/// observed during mission/respawn block coalescing (`title+0xad533c`).
+pub fn pool_sentinel_guard(blake3_hex: &str, base: usize) {
+    if blake3_hex != RETAIL_BUILD {
+        return;
+    }
+    if std::env::var("LARP_POOL_GUARD").ok().as_deref().map(str::trim) == Some("0") {
+        tracing::info!("hook: pool sentinel guard disabled via LARP_POOL_GUARD=0");
+        return;
+    }
+    const ENTRY_RVA: usize = 0xad52f0;
+    const EXPECTED: [u8; 12] = [0x48, 0x8b, 0x05, 0x29, 0x9d, 0x5b, 0x08, 0x44, 0x0f, 0xb7, 0xd9, 0x44];
+    POOL_COALESCE_BASE.store(base, Ordering::Release);
+    let target = (safe_pool_coalesce as *const () as usize as u64).to_le_bytes();
+    let mut detour = [0u8; 12];
+    detour[0] = 0x48;
+    detour[1] = 0xb8;
+    detour[2..10].copy_from_slice(&target);
+    detour[10] = 0xff;
+    detour[11] = 0xe0;
+    // SAFETY: `RETAIL_BUILD` image is mapped at `base` and no title code runs yet.
+    match unsafe { larp_loader::callhook::patch_bytes(base + ENTRY_RVA, &EXPECTED, &detour) } {
+        Ok(()) => tracing::info!("hook: pool sentinel guard placed at title+{ENTRY_RVA:#x}"),
+        Err(e) => tracing::warn!("hook: pool sentinel guard at title+{ENTRY_RVA:#x} not placed: {e}"),
+    }
+}
+
+#[cfg(test)]
+mod pool_guard_tests {
+    use super::*;
+
+    fn node(prev: i16, next: i16, f04: i16, size: u32) -> PoolNode {
+        PoolNode { prev, next, f04, f06: 0, f08: 0, size, f10: 0 }
+    }
+
+    #[test]
+    fn coalesce_nodes_skips_negative_sentinel_links_without_oob() {
+        let mut nodes = [
+            node(10, 20, 30, 100),
+            node(-1, -1, -1, 50),
+            node(0, 0, 0, 25),
+        ];
+        // `limit (1) <= cx (2)`: merges `r8` (idx 1, with `-1` prev/f04) into `r9` (idx 2).
+        unsafe { coalesce_nodes(nodes.as_mut_ptr(), 1, 2, 1) };
+        assert_eq!(nodes[2].size, 75);
+        assert_eq!(nodes[2].prev, -1);
+        assert_eq!(nodes[2].f04, -1);
+        assert_eq!(nodes[1].size, 0);
+
+        // `limit (2) > cx (0)`: merges idx 0 into idx 1 when `nodes[0].next == -1`.
+        nodes[0] = node(5, -1, 0, 40);
+        nodes[1] = node(0, 0, 0, 60);
+        unsafe { coalesce_nodes(nodes.as_mut_ptr(), 2, 0, 1) };
+        assert_eq!(nodes[1].size, 100);
+        assert_eq!(nodes[1].next, -1);
+
+        // Odd-index 20-byte `PoolNode` writes (`4 mod 8` alignment) must use unaligned stores.
+        let mut unaligned = [
+            node(0, 0, 0, 10),
+            node(0, -1, 0, 20),
+            node(1, -1, 0, 30),
+            node(0, -1, -1, 40),
+        ];
+        assert_ne!((unsafe { unaligned.as_ptr().add(1) } as usize) % 8, 0);
+        unsafe { coalesce_nodes(unaligned.as_mut_ptr(), 2, 1, 2) };
+        assert_eq!(unaligned[2].size, 50);
+        assert_eq!(unaligned[2].next, -1);
+        assert_eq!(unsafe { unaligned.as_ptr().add(1).cast::<u64>().read_unaligned() }, u64::MAX);
+
+        unsafe { coalesce_nodes(unaligned.as_mut_ptr(), 1, 2, 3) };
+        assert_eq!(unaligned[2].size, 90);
+        assert_eq!(unsafe { unaligned.as_ptr().add(3).cast::<u64>().read_unaligned() }, u64::MAX);
     }
 }

@@ -40,7 +40,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString};
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{BufReader, Read as _, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -149,7 +149,7 @@ struct Noted {
     keys: HashSet<String>,
     fresh: Vec<(String, Vec<u8>)>,
     shaders: HashSet<String>,
-    fresh_shaders: Vec<(String, Vec<u8>)>,
+    fresh_shaders: Vec<(String, Arc<Shader>)>,
     quads: HashSet<String>,
     fresh_quads: Vec<String>,
 }
@@ -170,7 +170,7 @@ pub(crate) fn note(key: &str, record: &Record, shaders: &[Arc<Shader>]) {
         noted.fresh.push((key.to_owned(), record.body()));
         for s in shaders {
             if noted.shaders.insert(s.hash.clone()) {
-                noted.fresh_shaders.push((s.hash.clone(), s.container.clone()));
+                noted.fresh_shaders.push((s.hash.clone(), Arc::clone(s)));
             }
         }
     }
@@ -264,24 +264,45 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
             quads: quads(),
         }
     });
-    let new_shaders: Vec<_> = fresh_shaders.into_iter().filter(|(hash, _)| !disk.shaders.contains(hash)).collect();
+    let (to_append, already_persisted): (Vec<_>, Vec<_>) =
+        fresh_shaders.into_iter().partition(|(hash, _)| !disk.shaders.contains(hash));
+    for (_, s) in already_persisted {
+        s.mark_persisted();
+    }
     let new: Vec<_> = fresh.into_iter().filter(|(key, _)| !disk.keys.contains(key)).collect();
     let new_quads: Vec<_> = fresh_quads.into_iter().filter(|key| !disk.quads.contains(key)).collect();
-    let put_back = |new_shaders, new, new_quads: Vec<String>| {
+    let put_back = |new_shaders: Vec<(String, Arc<Shader>)>, new, new_quads: Vec<String>| {
         if let Some(noted) = NOTED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-            noted.fresh_shaders.extend::<Vec<_>>(new_shaders);
+            noted.fresh_shaders.extend(new_shaders);
             noted.fresh.extend::<Vec<_>>(new);
             noted.fresh_quads.extend(new_quads);
         }
     };
-    if !new_shaders.is_empty() {
-        match append(&dir.join(SHADERS_FILE), disk.shaders_whole, SHADERS_TAG, &new_shaders) {
+    if !to_append.is_empty() {
+        let mut serialized = Vec::with_capacity(to_append.len());
+        let mut persisted_shaders = Vec::with_capacity(to_append.len());
+        for (hash, s) in &to_append {
+            let Some(bytes) = s.container_bytes() else {
+                let missing = s.hash.clone();
+                put_back(to_append, new, new_quads);
+                return Some(Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("container bytes of {missing} not held nor stored"),
+                )));
+            };
+            serialized.push((hash.clone(), bytes.to_vec()));
+            persisted_shaders.push(Arc::clone(s));
+        }
+        match append(&dir.join(SHADERS_FILE), disk.shaders_whole, SHADERS_TAG, &serialized) {
             Ok(whole) => {
                 disk.shaders_whole = whole;
-                disk.shaders.extend(new_shaders.into_iter().map(|(hash, _)| hash));
+                disk.shaders.extend(to_append.into_iter().map(|(hash, _)| hash));
+                for s in persisted_shaders {
+                    s.mark_persisted();
+                }
             }
             Err(e) => {
-                put_back(new_shaders, new, new_quads);
+                put_back(to_append, new, new_quads);
                 return Some(Err(e));
             }
         }
@@ -330,22 +351,202 @@ pub(crate) fn container_bytes() -> Vec<u8> {
     super::blobs::dir().and_then(|dir| std::fs::read(dir.join(SHADERS_FILE)).ok()).unwrap_or_default()
 }
 
+struct ShaderIndex {
+    path: std::path::PathBuf,
+    file_len: u64,
+    modified: Option<std::time::SystemTime>,
+    prefix: [u8; 64],
+    prefix_len: usize,
+    whole: u64,
+    at: HashMap<String, (u64, u32)>,
+}
+
+/// Byte offset and length index of containers stored in `created-shaders.bin`,
+/// keyed by the 16-hex-char BLAKE3 short hash (`Shader.hash`), so shed
+/// containers can be reloaded on demand without re-scanning the file.
+static SHADER_AT: Mutex<Option<ShaderIndex>> = Mutex::new(None);
+
+fn read_exact_or_eof(file: &mut impl std::io::Read, buf: &mut [u8]) -> std::io::Result<bool> {
+    let mut read = 0;
+    while read < buf.len() {
+        match file.read(&mut buf[read..]) {
+            Ok(0) => return Ok(false),
+            Ok(n) => read += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(true)
+}
+
+fn file_fingerprint(path: &Path) -> Option<(u64, Option<std::time::SystemTime>, [u8; 64], usize)> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    let mut prefix = [0u8; 64];
+    let mut prefix_len = 0;
+    while prefix_len < prefix.len() {
+        match std::io::Read::read(&mut file, &mut prefix[prefix_len..]) {
+            Ok(0) => break,
+            Ok(n) => prefix_len += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    Some((meta.len(), meta.modified().ok(), prefix, prefix_len))
+}
+
+fn index_shaders_from(path: &Path, start: u64, at: &mut HashMap<String, (u64, u32)>) -> std::io::Result<u64> {
+    let mut file = std::fs::File::open(path)?;
+    let mut whole = start;
+    if whole < SHADERS_TAG.len() as u64 {
+        let mut tag = [0; SHADERS_TAG.len()];
+        if !read_exact_or_eof(&mut file, &mut tag)? || &tag != SHADERS_TAG {
+            return Ok(0);
+        }
+        whole = SHADERS_TAG.len() as u64;
+    } else {
+        file.seek(SeekFrom::Start(whole))?;
+    }
+    let mut reader = BufReader::with_capacity(64 << 10, file);
+    let mut length = [0; 4];
+    let mut body = Vec::new();
+    while read_exact_or_eof(&mut reader, &mut length)? {
+        let len = u32::from_le_bytes(length);
+        if body.try_reserve(len as usize).is_err() && len as usize > body.capacity() {
+            break;
+        }
+        body.resize(len as usize, 0);
+        if !read_exact_or_eof(&mut reader, &mut body)? {
+            break;
+        }
+        at.insert(blake3::hash(&body).to_hex()[..16].to_owned(), (whole + 4, len));
+        whole += 4 + u64::from(len);
+    }
+    Ok(whole)
+}
+
+fn read_container_at(path: &Path, offset: u64, len: u32) -> Option<Vec<u8>> {
+    let mut file = std::fs::File::open(path).ok()?;
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    let mut bytes = vec![0; len as usize];
+    file.read_exact(&mut bytes).ok()?;
+    Some(bytes)
+}
+
+/// Reloads a persisted container from `created-shaders.bin` by `short` hash.
+pub(super) fn load_shader_bytes(short: &str) -> Option<Arc<[u8]>> {
+    let path = super::blobs::dir()?.join(SHADERS_FILE);
+    load_shader_bytes_in(&path, short)
+}
+
+fn load_shader_bytes_in(path: &Path, short: &str) -> Option<Arc<[u8]>> {
+    let (file_len, modified, prefix, prefix_len) = file_fingerprint(path)?;
+    let mut guard = SHADER_AT.lock().unwrap_or_else(|e| e.into_inner());
+    let idx = guard.get_or_insert_with(|| ShaderIndex {
+        path: path.to_path_buf(),
+        file_len,
+        modified,
+        prefix,
+        prefix_len,
+        whole: 0,
+        at: HashMap::new(),
+    });
+    if idx.path != path
+        || file_len < idx.whole
+        || idx.modified != modified
+        || idx.prefix_len != prefix_len
+        || idx.prefix[..prefix_len] != prefix[..prefix_len]
+    {
+        idx.path = path.to_path_buf();
+        idx.file_len = file_len;
+        idx.modified = modified;
+        idx.prefix = prefix;
+        idx.prefix_len = prefix_len;
+        idx.whole = 0;
+        idx.at.clear();
+    }
+    for _ in 0..2 {
+        if let Some(&(offset, len)) = idx.at.get(short) {
+            if let Some(bytes) = read_container_at(path, offset, len)
+                && blake3::hash(&bytes).to_hex()[..16] == *short
+            {
+                return Some(Arc::from(bytes));
+            }
+            idx.at.clear();
+            idx.whole = 0;
+        }
+        match index_shaders_from(path, idx.whole, &mut idx.at) {
+            Ok(whole) => {
+                idx.whole = whole;
+                idx.file_len = file_len;
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "shader containers: created-shaders.bin could not be read back");
+                return None;
+            }
+        }
+    }
+    None
+}
+
 /// The listed thread owns this index. Many recipes name the same shader: a
 /// repeat should neither hash its bytes again nor contend with live creations.
 pub(crate) struct ListedShaders<'a>(HashMap<String, (blake3::Hash, &'a [u8], Option<Arc<Shader>>)>);
 
 impl<'a> ListedShaders<'a> {
     pub(crate) fn new(bytes: &'a [u8]) -> Self {
-        let mut entries = HashMap::new();
-        visit_shaders(bytes, |full, container| {
-            entries.insert(full.to_hex()[..16].to_owned(), (full, container, None));
+        if !bytes.starts_with(SHADERS_TAG) {
+            return Self(HashMap::new());
+        }
+        // Scan record boundaries sequentially (length-prefixed, very fast),
+        // then BLAKE3-hash the containers in parallel when the catalog is large.
+        let mut at = Reader(&bytes[SHADERS_TAG.len()..]);
+        let mut containers: Vec<&'a [u8]> = Vec::new();
+        while let Some(container) = at.u32().and_then(|len| at.bytes(len as usize)) {
+            containers.push(container);
+        }
+        let mut entries = HashMap::with_capacity(containers.len());
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get().clamp(1, 8));
+        if containers.len() < 64 || threads <= 1 {
+            for container in containers {
+                let full = blake3::hash(container);
+                entries.insert(full.to_hex()[..16].to_owned(), (full, container, None));
+            }
+            return Self(entries);
+        }
+        let chunk_size = containers.len().div_ceil(threads);
+        let hashed: Vec<Vec<(String, blake3::Hash, &'a [u8])>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = containers
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    scope.spawn(move || {
+                        let mut out = Vec::with_capacity(chunk.len());
+                        for &container in chunk {
+                            let full = blake3::hash(container);
+                            out.push((full.to_hex()[..16].to_owned(), full, container));
+                        }
+                        out
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap_or_default()).collect()
         });
+        for part in hashed {
+            for (short, full, container) in part {
+                entries.insert(short, (full, container, None));
+            }
+        }
         Self(entries)
     }
 
     pub(crate) fn resolve(&mut self, stage: &'static str, short: &str) -> Option<Arc<Shader>> {
         let (full, bytes, held) = self.0.get_mut(short)?;
-        Some(held.get_or_insert_with(|| super::shader_hashed(stage, bytes, *full)).clone())
+        let shader = held.get_or_insert_with(|| {
+            let shader = super::shader_hashed(stage, bytes, *full);
+            shader.mark_persisted();
+            shader
+        });
+        Some(shader.clone())
     }
 }
 
@@ -361,27 +562,33 @@ pub(crate) fn quads() -> HashSet<String> {
 pub(crate) struct Listed {
     /// Stage and container hash, as `Shader` has them.
     pub(crate) shaders: Vec<(&'static str, String)>,
-    /// A stream's subobjects, type and data; `None` if it was no stream.
-    state: Option<Vec<(u32, Vec<u8>)>>,
+    /// Raw subobject stream (`kind: u32, len: u32, data: [u8; len]`, repeated);
+    /// `None` if it was no stream. Kept as one flat buffer instead of a `Vec`
+    /// per subobject to avoid ~1M tiny heap allocations when loading ~100k records.
+    state: Option<Vec<u8>>,
 }
 
 impl Listed {
     /// The graphics state the title's call made of these subobjects.
     pub(crate) fn graphics(&self) -> Option<Box<GraphicsState>> {
         let mut graphics = Box::new(GraphicsState::default());
-        for (kind, data) in self.state.as_ref()? {
-            if *kind == INPUT_LAYOUT {
+        let mut at = Reader(self.state.as_deref()?);
+        while !at.0.is_empty() {
+            let Some(kind) = at.u32() else { break };
+            let Some(len) = at.u32().map(|n| n as usize) else { break };
+            let Some(data) = at.bytes(len) else { break };
+            if kind == INPUT_LAYOUT {
                 let Some((names, elements)) = input_layout(data) else { continue };
                 let layout =
                     D3D12_INPUT_LAYOUT_DESC { pInputElementDescs: elements.as_ptr(), NumElements: elements.len() as u32 };
                 let mut subobject = [0u64; 3];
-                subobject[0] = u64::from(*kind);
+                subobject[0] = u64::from(kind);
                 // SAFETY: the layout fits at +8 of the 24 bytes; the state
                 // copies the elements and their names (`names` and
                 // `elements` live until after the call).
                 unsafe {
                     subobject.as_mut_ptr().cast::<u8>().add(8).cast::<D3D12_INPUT_LAYOUT_DESC>().write_unaligned(layout);
-                    graphics.read(*kind, subobject.as_ptr().cast());
+                    graphics.read(kind, subobject.as_ptr().cast());
                 }
                 drop(names);
             } else {
@@ -390,10 +597,10 @@ impl Listed {
                 // zeros.
                 let mut subobject = [0u8; 4 + 336];
                 subobject[..4].copy_from_slice(&kind.to_le_bytes());
-                let len = data.len().min(336);
-                subobject[4..4 + len].copy_from_slice(&data[..len]);
+                let copy_len = data.len().min(336);
+                subobject[4..4 + copy_len].copy_from_slice(&data[..copy_len]);
                 // SAFETY: a whole subobject of any type the state reads.
-                unsafe { graphics.read(*kind, subobject.as_ptr()) };
+                unsafe { graphics.read(kind, subobject.as_ptr()) };
             }
         }
         Some(graphics)
@@ -457,21 +664,23 @@ impl<'a> Reader<'a> {
 /// One record's body.
 fn listed(body: &[u8]) -> Option<Listed> {
     let mut at = Reader(body);
-    let mut shaders = Vec::new();
-    for _ in 0..at.u8()? {
+    let count = usize::from(at.u8()?);
+    let mut shaders = Vec::with_capacity(count);
+    for _ in 0..count {
         let stage = *STAGES.get(usize::from(at.u8()?))?;
         shaders.push((stage, format!("{:016x}", at.u64()?)));
     }
     let state = match at.u8()? {
         0 => None,
         _ => {
-            let mut state = Vec::new();
+            let raw = at.0;
+            // Validate every subobject is complete before accepting the record.
             while !at.0.is_empty() {
-                let kind = at.u32()?;
+                let _kind = at.u32()?;
                 let len = at.u32()? as usize;
-                state.push((kind, at.bytes(len)?.to_vec()));
+                let _ = at.bytes(len)?;
             }
-            Some(state)
+            Some(raw.to_vec())
         }
     };
     Some(Listed { shaders, state })
@@ -522,6 +731,87 @@ mod tests {
         let mut stored = ListedShaders::new(&file);
         assert!(stored.resolve("pixel", "not in the file").is_none());
         for _ in 0..2 { assert!(Arc::ptr_eq(&live, &stored.resolve("pixel", &live.hash).unwrap())); }
+    }
+
+    #[test]
+    fn a_let_go_container_is_read_back_from_the_file_also_once_appended_or_replaced() {
+        *SHADER_AT.lock().unwrap() = None;
+        let path = std::env::temp_dir().join(format!("larp-container-reload-{}.bin", std::process::id()));
+        let write_file = |containers: &[&[u8]]| {
+            let mut bytes = SHADERS_TAG.to_vec();
+            for c in containers {
+                bytes.extend_from_slice(&(c.len() as u32).to_le_bytes());
+                bytes.extend_from_slice(c);
+            }
+            std::fs::write(&path, bytes).unwrap();
+        };
+        let short = |bytes: &[u8]| blake3::hash(bytes).to_hex()[..16].to_owned();
+        let (a, b, c): (&[u8], &[u8], &[u8]) = (b"first container", b"second, longer container", b"third");
+        write_file(&[a, b]);
+        assert_eq!(load_shader_bytes_in(&path, &short(b)).as_deref(), Some(b));
+        assert_eq!(load_shader_bytes_in(&path, &short(a)).as_deref(), Some(a));
+        assert_eq!(load_shader_bytes_in(&path, &short(c)), None);
+        write_file(&[a, b, c]);
+        assert_eq!(load_shader_bytes_in(&path, &short(c)).as_deref(), Some(c));
+        write_file(&[c, b, a]);
+        assert_eq!(load_shader_bytes_in(&path, &short(a)).as_deref(), Some(a));
+        assert_eq!(load_shader_bytes_in(&path, &short(b)).as_deref(), Some(b));
+        let _ = std::fs::remove_file(&path);
+        *SHADER_AT.lock().unwrap() = None;
+    }
+
+    #[test]
+    fn torn_tail_preserves_complete_prefix_records() {
+        *SHADER_AT.lock().unwrap() = None;
+        let path = std::env::temp_dir().join(format!("larp-container-torn-{}.bin", std::process::id()));
+        let short = |bytes: &[u8]| blake3::hash(bytes).to_hex()[..16].to_owned();
+        let (a, b): (&[u8], &[u8]) = (b"complete container A", b"complete container B");
+        let mut bytes = SHADERS_TAG.to_vec();
+        for c in [a, b] {
+            bytes.extend_from_slice(&(c.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(c);
+        }
+        // Torn 2-byte length header at the tail must not hide `a` or `b`.
+        let mut torn_hdr = bytes.clone();
+        torn_hdr.extend_from_slice(&[0x20, 0x00]);
+        std::fs::write(&path, &torn_hdr).unwrap();
+        assert_eq!(load_shader_bytes_in(&path, &short(a)).as_deref(), Some(a));
+        assert_eq!(load_shader_bytes_in(&path, &short(b)).as_deref(), Some(b));
+
+        // Truncated record body at the tail must also leave `a` and `b` intact.
+        let mut torn_body = bytes;
+        torn_body.extend_from_slice(&128u32.to_le_bytes());
+        torn_body.extend_from_slice(b"short");
+        std::fs::write(&path, &torn_body).unwrap();
+        assert_eq!(load_shader_bytes_in(&path, &short(a)).as_deref(), Some(a));
+        assert_eq!(load_shader_bytes_in(&path, &short(b)).as_deref(), Some(b));
+        let _ = std::fs::remove_file(&path);
+        *SHADER_AT.lock().unwrap() = None;
+    }
+
+    #[test]
+    fn same_length_file_replacement_reindexes_from_start() {
+        *SHADER_AT.lock().unwrap() = None;
+        let path = std::env::temp_dir().join(format!("larp-container-samelen-{}.bin", std::process::id()));
+        let write_file = |containers: &[&[u8]]| {
+            let mut bytes = SHADERS_TAG.to_vec();
+            for c in containers {
+                bytes.extend_from_slice(&(c.len() as u32).to_le_bytes());
+                bytes.extend_from_slice(c);
+            }
+            std::fs::write(&path, bytes).unwrap();
+        };
+        let short = |bytes: &[u8]| blake3::hash(bytes).to_hex()[..16].to_owned();
+        let (a, b, c): (&[u8], &[u8], &[u8]) = (b"container-slot-AAA", b"container-slot-BBB", b"container-slot-CCC");
+        assert_eq!(a.len(), c.len());
+        write_file(&[a, b]);
+        assert_eq!(load_shader_bytes_in(&path, &short(a)).as_deref(), Some(a));
+        // Overwrite with exact same total file size (`[a, b]` -> `[c, b]`) within same ms.
+        write_file(&[c, b]);
+        assert_eq!(load_shader_bytes_in(&path, &short(c)).as_deref(), Some(c));
+        assert_eq!(load_shader_bytes_in(&path, &short(b)).as_deref(), Some(b));
+        let _ = std::fs::remove_file(&path);
+        *SHADER_AT.lock().unwrap() = None;
     }
 
     #[test]

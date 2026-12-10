@@ -449,9 +449,13 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
         crate::shows::wrote(cpu(0), Some(&copy), "as NIS's view of its copy of the upscaled picture");
         host.device.CreateUnorderedAccessView(output, None::<&ID3D12Resource>, Some(&write), cpu(1));
         crate::shows::wrote(cpu(1), Some(output), "as NIS's view of the upscaled picture");
-        crate::barriers::record_textures(l, &[output_there, copy_there]);
+        if !crate::barriers::record_textures(l, &[output_there, copy_there]) {
+            return;
+        }
         l.CopyTextureRegion(&location(&copy), 0, 0, 0, &location(output), None);
-        crate::barriers::record_textures(l, &[output_back, copy_back]);
+        if !crate::barriers::record_textures(l, &[output_back, copy_back]) {
+            return;
+        }
         l.SetDescriptorHeaps(&[Some(pass.views.clone())]);
         l.SetComputeRootSignature(&pass.root);
         l.SetPipelineState(pipeline);

@@ -47,6 +47,8 @@
 //
 // Names are from what the console code does with each value; what the title calls them is not known.
 
+#include "view_heap_layout.hlsli"
+
 cbuffer UserData : register(b0, space0) { uint4 ud[2]; };
 
 // The lists of host view slots view tables are read through (README "Descriptors").
@@ -56,9 +58,7 @@ ByteAddressBuffer table_lists : register(t252, space1);
 // the heap, except where the sum passes 2^32, as the translation does.
 ByteAddressBuffer view_shifts : register(t253, space1);
 
-static const uint NULL_SLOT = 999999u;        // the heap's null slot
-static const uint TITLE_SLOTS_END = 606782u;  // the null slot that ends the title's slots
-static const uint HEAP_VIEW_SLOT = 606783u;   // the raw view of the title's graphics heap
+static const uint TITLE_SLOTS_END = TITLE_LIMIT;  // the null slot that ends the title's slots
 static const uint MAX_BYTE = 2147483584u;     // the translation's bound on a raw byte offset
 static const uint MAX_ELEMENT = 134217727u;   // the translation's bound on a typed element index
 
@@ -198,16 +198,17 @@ bool pixel_hit(Bindings g, uint px, uint py, uint tile_texture)
     if (vis.y == 0u) return false;
 
     // 0x110-0x1b8.
-    uint obj = (vis.y & 0xffffu) - 1u;
+    bool has_obj = (vis.y & 0xffffu) != 0u;
+    uint obj = has_obj ? ((vis.y & 0xffffu) - 1u) : 0u;
     uint key = srv(g.instances).Load(at(g.instances, (vis.y >> 16u) * 48u + 32u)) & 0xffffu;
-    uint fields = uav(g.objects).Load(at(g.objects, obj * 12u + 8u));
+    uint fields = has_obj ? uav(g.objects).Load(at(g.objects, obj * 12u + 8u)) : 0u;
     uint view = srv(g.key_views).Load(at(g.key_views, key * 8u));
     uint mask_set = (fields & g.c1.x) >> (firstbitlow(g.c1.x) & 31u);
     if (!(key != 0u && view != 0xffffffffu && mask_set < 64u)) return false;
 
     // 0x1bc-0x238.
-    uint w0 = uav(g.objects).Load(at(g.objects, obj * 12u));
-    uint w1 = uav(g.objects).Load(at(g.objects, obj * 12u + 4u));
+    uint w0 = has_obj ? uav(g.objects).Load(at(g.objects, obj * 12u)) : 0u;
+    uint w1 = has_obj ? uav(g.objects).Load(at(g.objects, obj * 12u + 4u)) : 0u;
     const float k24 = asfloat(0x33800001u);
     precise float bz = float(vis.z & 0xffffffu);
     precise float bw = float(vis.w & 0xffffffu);

@@ -49,6 +49,9 @@ pub extern "system" fn RegisterAppStateChangeNotification(
     routines().push((id, routine, context as usize));
     // SAFETY: checked non-null; the title passes room for its registration.
     unsafe { registration.write(id) };
+    #[allow(unexpected_cfgs)]
+    #[cfg(larp_pgo_gen)]
+    pgo_flush::start_periodic();
     0
 }
 
@@ -300,9 +303,51 @@ pub fn wait_for_previous() {
     }
 }
 
+#[allow(unexpected_cfgs)]
+#[cfg(larp_pgo_gen)]
+mod pgo_flush {
+    use std::sync::{Mutex, Once};
+    use std::time::Duration;
+
+    static START: Once = Once::new();
+    static WRITE_LOCK: Mutex<()> = Mutex::new(());
+
+    pub(super) fn flush(reason: &'static str) {
+        let _guard = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe extern "C" {
+            fn __llvm_profile_write_file() -> i32;
+        }
+        // SAFETY: LLVM compiler-rt profile writer may be called at any point
+        // to flush cumulative counters to disk; serialized by WRITE_LOCK.
+        let failed = unsafe { __llvm_profile_write_file() };
+        tracing::info!(failed, reason, "PGO profile flushed");
+    }
+
+    pub(super) fn start_periodic() {
+        START.call_once(|| {
+            let every_s = std::env::var("LARP_PGO_FLUSH_EVERY_S")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(20);
+            if every_s == 0 {
+                return;
+            }
+            let _ = std::thread::Builder::new()
+                .name("larp: pgo flush".to_string())
+                .spawn(move || loop {
+                    std::thread::sleep(Duration::from_secs(every_s));
+                    flush("periodic");
+                });
+        });
+    }
+}
+
 fn end() {
     // Compiled host pipelines kept for the next run.
     larp_gpu::pipeline::save_pipeline_cache();
+    #[allow(unexpected_cfgs)]
+    #[cfg(larp_pgo_gen)]
+    pgo_flush::flush("exit");
     // SAFETY: ends this process, as the console ends a suspended title.
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };
 }

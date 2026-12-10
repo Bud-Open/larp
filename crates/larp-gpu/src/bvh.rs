@@ -17,7 +17,7 @@
 
 #[cfg(feature = "diagnostics")]
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 /// Set once the four are in place (see [`hooked`]).
 static HOOKED: AtomicBool = AtomicBool::new(false);
@@ -49,28 +49,51 @@ fn read<T: Copy + Default>(at: u64) -> Option<T> {
 /// records after it, then a dword per triangle (the second header dword
 /// counts them), then 16-bit indices, which a block record places at up
 /// to 2 × 0x1FFFF bytes and a triangle's dword up to 254 bytes further.
-/// The end is taken from the block records (at most 4096 read); 0 if the
+/// The end is taken from the block records (all of them read); 0 if the
 /// header cannot be read. The bytes are read from the system copy of a
 /// piece's address.
 pub(crate) fn packed_indices(ib: u64) -> u64 {
     // A piece's address is not memory: its system copy is read
     // (`crate::pieces`).
     let ib = crate::pieces::readable(ib, 12, crate::pieces::Reader::PackedIndices);
-    let (Some(d0), Some(d1)) = (read::<u32>(ib), read::<u32>(ib + 4)) else {
+    let Some([d0, d1]) = read::<[u32; 2]>(ib) else {
         return 0;
     };
+    let blocks = u64::from(d0 & 0x1FFFF);
+    let need = (blocks * 16) as usize;
+    if need == 0 {
+        return packed_indices_len(d0, d1, &[]);
+    }
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    SCRATCH.with_borrow_mut(|records| {
+        records.resize(need, 0);
+        if crate::host::read_into((ib + 12) as *const u8, &mut records[..need]) {
+            packed_indices_len(d0, d1, &records[..need])
+        } else {
+            // The records could not be read: the furthest placement falls back
+            // to the format's maximum.
+            packed_indices_len(d0, d1, &[])
+        }
+    })
+}
+
+/// The header and block-record arithmetic of [`packed_indices`], pure: the
+/// length of a packed index buffer with header dwords `d0`, `d1` and its
+/// block records read (empty where there are none or they could not be
+/// read, in which case the furthest placement is the format's maximum).
+fn packed_indices_len(d0: u32, d1: u32, records: &[u8]) -> u64 {
     let blocks = u64::from(d0 & 0x1FFFF);
     let triangles = 12 + 16 * blocks;
     let indices = triangles + 4 * u64::from(d1);
     let mut furthest = 0u64;
-    let mut records = vec![0u8; (blocks.min(4096) * 16) as usize];
-    if !records.is_empty() && crate::host::read_into((ib + 12) as *const u8, &mut records) {
-        for r in records.chunks_exact(16) {
-            let x = u32::from_le_bytes([r[0], r[1], r[2], r[3]]);
-            let y = u32::from_le_bytes([r[4], r[5], r[6], r[7]]);
-            furthest = furthest.max(u64::from(((x << 2) & 0x1_0000) | (y & 0xFFFF)));
-        }
-    } else {
+    for r in records.chunks_exact(16) {
+        let x = u32::from_le_bytes([r[0], r[1], r[2], r[3]]);
+        let y = u32::from_le_bytes([r[4], r[5], r[6], r[7]]);
+        furthest = furthest.max(u64::from(((x << 2) & 0x1_0000) | (y & 0xFFFF)));
+    }
+    if records.is_empty() {
         furthest = 0x1FFFF;
     }
     indices + 2 * furthest + 256 + 4
@@ -184,34 +207,48 @@ pub fn arena_at(global: usize, failures: Option<usize>) {
     FAILURES.store(failures.unwrap_or(0), Ordering::Release);
 }
 
-/// The title's arena object and its vtable entry at `slot`; `None` without one (not known for
-/// this build, none made yet, or after the device's end).
-fn arena_entry(slot: u64) -> Option<(u64, u64)> {
+/// Cached vtable entries (`+0x48` size, `+0xC0` owns) for the current
+/// `g_mem_bvh_arena_q` object: avoids 2 extra `ReadProcessMemory` syscalls per
+/// arena query when the arena pointer has not changed.
+static CACHED_ARENA: AtomicU64 = AtomicU64::new(0);
+static CACHED_SIZE_FN: AtomicU64 = AtomicU64::new(0);
+static CACHED_OWNS_FN: AtomicU64 = AtomicU64::new(0);
+
+/// The title's arena object and its cached `(size_fn +0x48, owns_fn +0xC0)`
+/// vtable entries; `None` without one.
+fn arena_entries() -> Option<(u64, u64, u64)> {
     let global = ARENA.load(Ordering::Acquire) as u64;
     let arena = read::<u64>(global).filter(|&a| a != 0)?;
-    let entry = read::<u64>(read::<u64>(arena)? + slot).filter(|&f| f != 0)?;
-    Some((arena, entry))
+    if CACHED_ARENA.load(Ordering::Acquire) == arena {
+        let size_fn = CACHED_SIZE_FN.load(Ordering::Relaxed);
+        let owns_fn = CACHED_OWNS_FN.load(Ordering::Relaxed);
+        if size_fn != 0 && owns_fn != 0 {
+            return Some((arena, size_fn, owns_fn));
+        }
+    }
+    let vtable = read::<u64>(arena)?;
+    let size_fn = read::<u64>(vtable + 0x48).filter(|&f| f != 0)?;
+    let owns_fn = read::<u64>(vtable + 0xC0).filter(|&f| f != 0)?;
+    CACHED_SIZE_FN.store(size_fn, Ordering::Relaxed);
+    CACHED_OWNS_FN.store(owns_fn, Ordering::Relaxed);
+    CACHED_ARENA.store(arena, Ordering::Release);
+    Some((arena, size_fn, owns_fn))
 }
 
-/// The size of the range the title's structure arena handed out at `at` (on its 256 bytes), 0
-/// for an address it did not hand out or without an arena. By the allocator's own size entry
-/// (its vtable's +0x48, (this, address)), which takes a lock of the title's: call it with no
-/// lock of the layer held.
-pub(crate) fn handed_out(at: u64) -> u64 {
-    let Some((arena, entry)) = arena_entry(0x48) else { return 0 };
-    // SAFETY: the title's allocator's size entry, called as the title calls it.
-    let size: extern "system" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(entry as usize) };
-    size(arena, at)
-}
-
-/// Whether `at` lies in the title's structure arena's block (its vtable's +0xC0, (this,
-/// address), what `xmem_free_bvh` asks); false without an arena. A title lock, as
-/// [`handed_out`].
-pub(crate) fn in_arena(at: u64) -> bool {
-    let Some((arena, entry)) = arena_entry(0xC0) else { return false };
+/// Whether `at` lies in the title's structure arena's block (vtable +0xC0) and, if so, the
+/// size of the range the arena handed out there (vtable +0x48, on its 256 bytes, 0 if not
+/// handed out), in a single arena pointer lookup: `Some(size)` in the arena, `None` outside
+/// or without an arena. Takes a lock of the title's: call with no lock of the layer held.
+pub(crate) fn arena_range(at: u64) -> Option<u64> {
+    let (arena, size_fn, owns_fn) = arena_entries()?;
     // SAFETY: the title's allocator's owns entry, called as `xmem_free_bvh` calls it.
-    let owns: extern "system" fn(u64, u64) -> u8 = unsafe { std::mem::transmute(entry as usize) };
-    owns(arena, at) != 0
+    let owns: extern "system" fn(u64, u64) -> u8 = unsafe { std::mem::transmute(owns_fn as usize) };
+    if owns(arena, at) == 0 {
+        return None;
+    }
+    // SAFETY: the title's allocator's size entry, called as the title calls it.
+    let size: extern "system" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(size_fn as usize) };
+    Some(size(arena, at))
 }
 
 /// The title's count of failed allocations of structure memory since its start (the larger of
@@ -315,4 +352,51 @@ pub(crate) fn timing_line(by: &[(String, (u64, u64, u64))], frames: f64) {
         ms(walks.iter().map(|w| w.2).sum()),
         if walk_text.is_empty() { "none".to_owned() } else { walk_text.join(", ") },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::packed_indices_len;
+
+    /// A 16-byte block record: `x` and `y` as the loaders read them.
+    fn record(x: u32, y: u32) -> [u8; 16] {
+        let mut r = [0u8; 16];
+        r[0..4].copy_from_slice(&x.to_le_bytes());
+        r[4..8].copy_from_slice(&y.to_le_bytes());
+        r
+    }
+
+    /// A packed index buffer the old 4096-record cap handled correctly: every
+    /// record is inside the scanned window, so the length is unchanged by the
+    /// full scan.
+    #[test]
+    fn packed_indices_len_preserved_within_old_cap() {
+        let blocks = 100u32;
+        let d1 = 50u32;
+        let mut records = Vec::new();
+        for i in 0..blocks {
+            // Record 30 places its indices furthest, inside the old window.
+            records.extend_from_slice(&record(0, if i == 30 { 0x1234 } else { 0 }));
+        }
+        // 12 header + 16*blocks triangles + 4*d1 indices + 2*furthest + 256 + 4.
+        let expected = 12 + 16 * u64::from(blocks) + 4 * u64::from(d1) + 2 * 0x1234 + 256 + 4;
+        assert_eq!(packed_indices_len(blocks, d1, &records), expected);
+    }
+
+    /// A packed index buffer larger than the old cap: the furthest placement
+    /// sits in record 4500, past the first 4096 records the old scan read.
+    /// Pre-fix the capped scan missed it and returned 120272, under-sizing the
+    /// host copy; post-fix the full scan returns 251342.
+    #[test]
+    fn packed_indices_len_scans_past_4096_records() {
+        let blocks = 5000u32;
+        let d1 = 10000u32;
+        let mut records = Vec::new();
+        for i in 0..blocks {
+            records.extend_from_slice(&record(0, if i == 4500 { 0xFFFF } else { 0 }));
+        }
+        let expected = 12 + 16 * u64::from(blocks) + 4 * u64::from(d1) + 2 * 0xFFFF + 256 + 4;
+        assert_eq!(expected, 251342);
+        assert_eq!(packed_indices_len(blocks, d1, &records), expected);
+    }
 }

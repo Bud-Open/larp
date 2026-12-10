@@ -1,0 +1,8 @@
+# CS_TransmissionVolumetricsSubmerged. Descriptor tables come from the title's
+# layout. Static sampler words are from the matching replacement HLSL.
+sampler 0 00000092 00c00000 14000000 00000000
+sampler 1 00000092 00c00000 14500000 00000000
+sampler 2 00000000 00c00000 18500000 00000000
+sampler 3 000001b6 00c00000 18500000 00000000
+sampler 4 00003092 00c00000 18500000 00000000 compare
+sampler 5 00000092 00c00000 18500000 00000000

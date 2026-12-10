@@ -135,7 +135,8 @@ fn valid_container(name: &str) -> bool {
 /// A committed version of a container.
 struct Version {
     dir: PathBuf,
-    number: u64,
+    /// Includes occupied newer numbers whose version could not be read.
+    highest: u64,
     name: String,
     display: String,
     /// Blob names; blob `i` is the file `i`.
@@ -177,38 +178,76 @@ fn parse_manifest(bytes: &[u8]) -> Option<Vec<String>> {
     (out.len() >= 2).then_some(out)
 }
 
-/// The container's newest committed version, if any. Removes what a crash
-/// left: unfinished versions and older ones.
+fn version_number(name: &str) -> Option<u64> {
+    let digits = name.strip_prefix('v')?;
+    if digits.is_empty() || digits.starts_with('0') || !digits.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+/// VIctory's recovery rule: establish a readable version before pruning
+/// any older one. A broken newer directory keeps its number, not its priority.
 fn current(dir: &Path) -> std::io::Result<Option<Version>> {
     let mut committed = Vec::new();
-    for entry in std::fs::read_dir(dir)?.flatten() {
+    let mut highest = 0;
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
         let file = entry.file_name();
         let file = file.to_string_lossy();
-        if file.ends_with(".new") {
-            std::fs::remove_dir_all(entry.path())?;
-        } else if let Some(n) = file.strip_prefix('v').and_then(|n| n.parse::<u64>().ok()) {
-            committed.push(n);
+        if let Some(n) = version_number(&file) {
+            highest = highest.max(n);
+            if entry.file_type()?.is_dir() { committed.push(n); }
+        } else if file.strip_suffix(".new").and_then(version_number).is_some() {
+            let _ = std::fs::remove_dir_all(entry.path());
         }
     }
-    committed.sort_unstable();
-    let Some(&number) = committed.last() else {
-        return Ok(None);
-    };
-    for old in &committed[..committed.len() - 1] {
-        std::fs::remove_dir_all(dir.join(format!("v{old}")))?;
+    committed.sort_unstable_by(|a, b| b.cmp(a));
+    for (i, number) in committed.iter().enumerate() {
+        let path = dir.join(format!("v{number}"));
+        let manifest = match std::fs::read(path.join(MANIFEST)) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!(version = number, err = %e, "xgamesave: skipping unreadable manifest");
+                }
+                continue;
+            }
+        };
+        let Some(mut names) = parse_manifest(&manifest) else { continue };
+        let blobs = names.split_off(2);
+        let Ok([name, display]) = <[String; 2]>::try_from(names) else { continue };
+        let expected = container_dir(Path::new(""), &name);
+        if !dir.file_name().zip(expected.file_name()).is_some_and(|(a, b)| a.eq_ignore_ascii_case(b)) {
+            continue;
+        }
+        let complete = (0..blobs.len()).all(|b| blob_readable(&path.join(b.to_string())));
+        if !complete { continue; }
+        for old in &committed[i + 1..] {
+            let _ = std::fs::remove_dir_all(dir.join(format!("v{old}")));
+        }
+        return Ok(Some(Version { dir: path, highest, name, display, blobs }));
     }
-    let version = dir.join(format!("v{number}"));
-    let bad = || std::io::Error::new(std::io::ErrorKind::InvalidData, "bad save manifest");
-    let mut names = parse_manifest(&std::fs::read(version.join(MANIFEST))?).ok_or_else(bad)?;
-    let blobs = names.split_off(2);
-    let [name, display] = <[String; 2]>::try_from(names).map_err(|_| bad())?;
-    Ok(Some(Version {
-        dir: version,
-        number,
-        name,
-        display,
-        blobs,
-    }))
+    if highest == 0 { Ok(None) } else {
+        Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "no complete committed save version"))
+    }
+}
+
+/// Streams the entire save blob and checks that the full `expected_len` bytes read cleanly.
+fn stream_matches_len<R: std::io::Read>(mut reader: R, expected_len: u64) -> bool {
+    matches!(std::io::copy(&mut reader, &mut std::io::sink()), Ok(n) if n == expected_len)
+}
+
+/// Verifies that a save blob path is a regular file whose entire byte length
+/// can be read without tail truncation or I/O errors.
+fn blob_readable(path: &Path) -> bool {
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    meta.is_file() && stream_matches_len(file, meta.len())
 }
 
 /// The version of container `name` in `dir`; none for a missing container
@@ -461,7 +500,7 @@ impl Update {
         }
         let display = self.display.as_deref();
         let display = display.or(current.as_ref().map(|v| v.display.as_str()));
-        let number = current.as_ref().map_or(1, |v| v.number + 1);
+        let Some(number) = current.as_ref().map_or(Some(1), |v| v.highest.checked_add(1)) else { return NO_ACCESS };
         if let Err(e) = commit(&self.dir, number, &self.name, display.unwrap_or(""), &blobs) {
             return io_error(&self.dir, &e);
         }
@@ -471,6 +510,74 @@ impl Update {
         }
         S_OK
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_bad_newer_version_does_not_displace_the_last_complete_save() {
+    let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("larp-recover-{}-{unique}", std::process::id()));
+    let dir = container_dir(&root, "test");
+    commit(&dir, 1, "test", "", &[("checkpoint", Source::Data(b"last good"))]).unwrap();
+    std::fs::create_dir(dir.join("v2")).unwrap();
+    std::fs::write(dir.join("v2/manifest"), b"torn").unwrap();
+    std::fs::create_dir(dir.join("v3")).unwrap();
+    std::fs::write(dir.join("v3/manifest"), manifest("test", "", &["missing"])).unwrap();
+    commit(&dir, 4, "another slot", "", &[("checkpoint", Source::Data(b"wrong slot"))]).unwrap();
+    std::fs::create_dir(dir.join("v09")).unwrap();
+    let c = Container { dir: dir.clone(), name: "test".into() };
+    assert_eq!(read(&c, None).unwrap()[0].1, b"last good");
+    let update = Update { dir: dir.clone(), name: "test".into(), display: None,
+        changes: vec![("checkpoint".into(), Some(b"next".to_vec()))] };
+    assert_eq!(update.submit(), S_OK);
+    assert!(dir.join("v5/manifest").is_file());
+    assert_eq!(read(&c, None).unwrap()[0].1, b"next");
+    assert!(dir.join("v09").is_dir());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn unreadable_newer_manifest_or_blob_directory_falls_back_without_deleting_older_save() {
+    let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("larp-recover-unreadable-{}-{unique}", std::process::id()));
+    let dir = container_dir(&root, "test");
+    commit(&dir, 1, "test", "", &[("checkpoint", Source::Data(b"good v1"))]).unwrap();
+
+    // v2 has a directory where `manifest` file should be (IsADirectory / PermissionDenied, not NotFound).
+    std::fs::create_dir_all(dir.join("v2").join(MANIFEST)).unwrap();
+    // v3 has a valid manifest, but its blob path `0` is a directory (not a readable file).
+    std::fs::create_dir(dir.join("v3")).unwrap();
+    std::fs::write(dir.join("v3/manifest"), manifest("test", "", &["checkpoint"])).unwrap();
+    std::fs::create_dir(dir.join("v3/0")).unwrap();
+
+    let c = Container { dir: dir.clone(), name: "test".into() };
+    assert_eq!(read(&c, None).unwrap()[0].1, b"good v1");
+    assert!(dir.join("v1/manifest").is_file(), "older valid save must remain intact");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn late_blob_io_error_or_short_read_is_rejected_by_full_stream_validation() {
+    struct FailAfterFirstByte {
+        sent_first: bool,
+    }
+    impl std::io::Read for FailAfterFirstByte {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if !self.sent_first && !buf.is_empty() {
+                self.sent_first = true;
+                buf[0] = b'A';
+                return Ok(1);
+            }
+            Err(std::io::Error::new(std::io::ErrorKind::Other, "late tail I/O error"))
+        }
+    }
+
+    assert!(!stream_matches_len(FailAfterFirstByte { sent_first: false }, 16));
+    assert!(!stream_matches_len(std::io::Cursor::new(b"short"), 16));
+    assert!(stream_matches_len(std::io::Cursor::new(vec![b'x'; 4096]), 4096));
+    assert!(stream_matches_len(std::io::Cursor::new(b""), 0));
 }
 
 /// Deletes a container: renamed away (one step), then removed.

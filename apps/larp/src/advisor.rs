@@ -9,7 +9,7 @@
 
 #[cfg(windows)]
 pub fn check() {
-    if std::env::var("LARP_NO_ADVISOR").is_ok_and(|v| v.trim() == "1") {
+    if larp_hle::on_wine() || std::env::var("LARP_NO_ADVISOR").is_ok_and(|v| v.trim() == "1") {
         return;
     }
 

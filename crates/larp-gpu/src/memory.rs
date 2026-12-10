@@ -37,7 +37,7 @@
 //! bytes are compared on the CPU afterwards, as for any unordered access
 //! view): a dirty-page mask written by the shader would bound both.
 
-use std::collections::HashMap;
+use std::collections::BinaryHeap;
 use std::sync::{Arc, Mutex};
 
 use larp_shader::emit::{MEMORY_FAULTS, MEMORY_PAGES};
@@ -45,12 +45,14 @@ use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::askwhy::{Ask, Who};
 use crate::descriptor::host::HostHeap;
-use crate::host::{HostList, host};
+use crate::host::{FastMap, FastSet, HostList, host};
 use crate::shadow::Shadow;
 
 /// Copies that can be numbered (the run of heap slots is one longer). A
 /// listed frame of the opening cutscene names about 50 windows.
 const COPIES: u32 = 1023;
+type CopyNumber = u16;
+const _: () = assert!(COPIES <= CopyNumber::MAX as u32);
 /// A window of memory outside buffers (`shadow.rs`).
 const CELL: u64 = 4 << 20;
 /// A directory page.
@@ -63,31 +65,40 @@ const SECTION: u64 = crate::pieces::LARGE;
 struct Memory {
     /// Buffer, its mapping, its GPU address.
     directory: (ID3D12Resource, *mut u32, u64),
-    /// What the CPU wrote to the directory, two dwords a page: read here,
-    /// not through the mapping (shaders never write the directory, and a
-    /// directory in the card's memory is slow to read from the CPU).
-    entries: Vec<u32>,
+    /// CPU mirror of directory copy numbers only. Zero means no copy;
+    /// page offsets live only in the GPU-facing directory.
+    copy_numbers: Vec<CopyNumber>,
     faults: (ID3D12Resource, *mut u32, u64),
     /// Copy `n` is `copies[n - 1]`; None: a number given back
     /// ([`Memory::give_back`]), free for the next copy.
     copies: Vec<Option<Numbered>>,
     /// Numbered copies by their `Arc` (its address while numbered) and
     /// section ([`Numbered::section`]; `u64::MAX` for a whole copy).
-    by_shadow: HashMap<(usize, u64), u32>,
-    /// Numbers given back, free.
-    free: Vec<u32>,
+    by_shadow: FastMap<(usize, u64), CopyNumber>,
+    /// Zero-based copy indices given back, free.
+    free: Vec<CopyNumber>,
+    /// Idle copies in least-recently-used order, built at most once per frame.
+    idle_candidates: BinaryHeap<std::cmp::Reverse<(u64, usize)>>,
+    /// Frame in which `idle_candidates` was built.
+    idle_candidates_frame: u64,
     /// Numbers handed out so far: each hand-out's id (`Numbered::id`).
     handed: u64,
     /// Per host view heap (by address): the first slot of its run, the
     /// hand-out whose view each slot shows (0: the null view), and
     /// `handed` when the run was last brought up to date.
-    heaps: HashMap<usize, HeapRun>,
+    heaps: FastMap<usize, HeapRun>,
     /// The frame the faults were last read in.
     frame: u64,
+    /// Reused scratch space for fault pages read at each frame boundary.
+    fault_pages: Vec<u32>,
     /// The frame now, for `Numbered::used`.
     now: u64,
-    /// Pages asked for this frame that are not the title's memory.
-    refused: std::collections::HashSet<u64>,
+    /// Pages asked for that are not the title's memory (retained across frames
+    /// to avoid per-frame `VirtualQuery` syscalls on float root constants;
+    /// cleared periodically and bypassed on GPU fault reports).
+    refused: FastSet<u64>,
+    /// The frame `refused` was last cleared.
+    refused_cleared: u64,
 }
 
 /// A numbered copy.
@@ -134,6 +145,68 @@ const IDLE_FRAMES: u64 = 8;
 /// number (diagnostics).
 static GIVEN_BACK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static NO_NUMBER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Copies let go because only this table still held them
+/// ([`Memory::orphans`]), since the start, and their bytes.
+static ORPHANS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Whether a numbered copy is let go: only this table holds it (`holders`,
+/// the strong count of its `Arc`, is 1) and nothing named it for
+/// [`IDLE_FRAMES`] frames. Every table that hands a copy out holds it (a
+/// title buffer's entry, the windows', the pieces', the fed heap), and so
+/// does every list that reads or writes it until its reset: held by none,
+/// its title buffer was released or replaced, no ask finds it again and
+/// nothing brings it up to date. Its pages are emptied as for any number
+/// given back, so a shader that still reaches one notes a fault and the
+/// page gets the copy that answers for the memory now.
+fn orphaned(holders: usize, used: u64, now: u64) -> bool {
+    holders == 1 && used + IDLE_FRAMES <= now
+}
+
+/// Whether [`Memory::orphans`] runs: `LARP_MEMORY_ORPHANS=1`, off unless
+/// set. A shader that reaches such a copy's pages after it is let go reads
+/// zeros for a frame where it read the copy's last contents, which no run
+/// in the world has been checked for yet (#468).
+fn orphans_let_go() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_MEMORY_ORPHANS").is_some_and(|v| v == "1"))
+}
+
+/// What [`Memory::orphans`] gave, let go when dropped: declared before the
+/// table's guard, so with its lock let go, and once no submission running
+/// now may still read them (`crate::host::retire`).
+struct LetGo(Vec<Arc<Shadow>>);
+
+impl Drop for LetGo {
+    fn drop(&mut self) {
+        for shadow in self.0.drain(..) {
+            crate::host::retire(shadow);
+        }
+    }
+}
+
+/// For the memory line (`crate::shadow::memory_line`): the copies numbered
+/// now and their bytes, of them those nothing named in the last
+/// [`IDLE_FRAMES`] frames and their bytes, and [`ORPHANS`].
+pub(crate) fn held() -> [u64; 6] {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut out = [0u64; 6];
+    if let Some(m) = memory().as_ref() {
+        let now = crate::frame::current();
+        for c in m.copies.iter().flatten() {
+            let (_, len) = c.span();
+            out[0] += 1;
+            out[1] += len;
+            if c.used.get() + IDLE_FRAMES <= now {
+                out[2] += 1;
+                out[3] += len;
+            }
+        }
+    }
+    out[4] = ORPHANS[0].load(Relaxed);
+    out[5] = ORPHANS[1].load(Relaxed);
+    out
+}
 
 /// Per frame, what the lists of shaders that read title memory by address
 /// asked of the refreshes ([`ready`]): lists that looked over the numbered
@@ -205,16 +278,20 @@ impl Memory {
         let faults = make(fault_dwords, "faults")?;
         Some(Memory {
             directory,
-            entries: vec![0; dwords as usize],
+            copy_numbers: vec![0; MEMORY_PAGES as usize],
             faults,
             copies: Vec::new(),
-            by_shadow: HashMap::new(),
+            by_shadow: FastMap::default(),
             free: Vec::new(),
+            idle_candidates: BinaryHeap::with_capacity(COPIES as usize),
+            idle_candidates_frame: u64::MAX,
             handed: 0,
-            heaps: HashMap::new(),
+            heaps: FastMap::default(),
             frame: u64::MAX,
+            fault_pages: Vec::with_capacity(MEMORY_FAULTS as usize - 1),
             now: crate::frame::current(),
-            refused: Default::default(),
+            refused: FastSet::default(),
+            refused_cleared: 0,
         })
     }
 
@@ -227,9 +304,9 @@ impl Memory {
         if page >= u64::from(MEMORY_PAGES) - 1 {
             return Err("past the directory");
         }
-        let n = self.entry(page).0;
+        let n = self.copy_number(page);
         if n != 0 {
-            if let Some(Some(c)) = self.copies.get(n as usize - 1) {
+            if let Some(Some(c)) = self.copies.get(usize::from(n) - 1) {
                 c_used(c, self.now);
             }
             return Ok(());
@@ -267,7 +344,7 @@ impl Memory {
         });
         let key = (Arc::as_ptr(&shadow) as usize, section.map_or(u64::MAX, |s| s.0));
         let n = match self.by_shadow.get(&key) {
-            Some(&n) => n as usize,
+            Some(&n) => usize::from(n),
             None => {
                 let Some(n) = self.number() else {
                     NO_NUMBER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -282,24 +359,32 @@ impl Memory {
                     return Err("no number left for another copy");
                 };
                 self.handed += 1;
-                self.by_shadow.insert(key, n as u32);
+                self.by_shadow.insert(
+                    key,
+                    CopyNumber::try_from(n).expect("copy index is bounded by COPIES"),
+                );
                 // Every page the copy holds whole, not only the one asked
                 // for: a structure is more than 64 KiB.
                 // shortcut: a page of a title buffer inside this one that
                 // has a copy of its own is given this copy too.
-                let mut pages = Vec::new();
+                let mut new_pages: Vec<(u64, u32)> = Vec::new();
                 let (first, len) = {
                     let (first, len) = shadow.span();
                     section.map_or((first, len), |(at, n)| (first + at, n))
                 };
                 let mut at = first.next_multiple_of(PAGE);
                 while at + PAGE <= first + len && at / PAGE < u64::from(MEMORY_PAGES) - 1 {
-                    if self.entry(at / PAGE).0 == 0 {
-                        self.fill(at / PAGE, n as u32 + 1, (at - first) as u32);
-                        pages.push((at / PAGE) as u32);
+                    let p = at / PAGE;
+                    if self.copy_number(p) == 0 {
+                        new_pages.push((p, (at - first) as u32));
                     }
                     at += PAGE;
                 }
+                self.fill_batch(
+                    &new_pages,
+                    CopyNumber::try_from(n + 1).expect("copy number is bounded by COPIES"),
+                );
+                let pages: Vec<u32> = new_pages.into_iter().map(|(p, _)| p as u32).collect();
                 self.copies[n] = Some(Numbered {
                     shadow: shadow.clone(),
                     id: self.handed,
@@ -311,8 +396,12 @@ impl Memory {
             }
         };
         let offset = shadow.offset_in(start).unwrap_or(0) - section.map_or(0, |s| s.0);
-        if self.entry(page).0 == 0 {
-            self.fill(page, n as u32 + 1, offset as u32);
+        if self.copy_number(page) == 0 {
+            self.fill(
+                page,
+                CopyNumber::try_from(n + 1).expect("copy number is bounded by COPIES"),
+                offset as u32,
+            );
             if let Some(Some(c)) = self.copies.get_mut(n) {
                 c.pages.push(page as u32);
             }
@@ -323,42 +412,72 @@ impl Memory {
         Ok(())
     }
 
-    /// Directory entry `page` as the CPU wrote it: the copy's number (0:
-    /// none), the page's byte offset in it.
-    fn entry(&self, page: u64) -> (u32, u32) {
-        let at = page as usize * 2;
-        (self.entries[at], self.entries[at + 1])
+    /// Copy number for a directory page (0: no copy).
+    fn copy_number(&self, page: u64) -> CopyNumber {
+        self.copy_numbers[page as usize]
     }
 
     /// Fills directory entry `page`: the offset first, then the number, so
     /// that a shader that sees the number sees the offset too (the fence
     /// keeps the order for a directory in the card's memory, whose mapping
     /// combines writes).
-    fn fill(&mut self, page: u64, n: u32, offset: u32) {
-        let at = page as usize * 2;
-        self.entries[at + 1] = offset;
-        self.entries[at] = n;
+    fn fill(&mut self, page: u64, n: CopyNumber, offset: u32) {
+        let page = page as usize;
+        let at = page * 2;
+        self.copy_numbers[page] = n;
         // SAFETY: inside the directory's mapping.
         unsafe {
             let entry = self.directory.1.add(at);
             entry.add(1).write_volatile(offset);
             std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-            entry.write_volatile(n);
+            entry.write_volatile(u32::from(n));
         }
     }
 
-    /// Empties directory entry `page`: the number first, so that a shader
-    /// that sees no number reads no offset.
-    fn empty(&mut self, page: u64) {
-        let at = page as usize * 2;
-        self.entries[at] = 0;
-        self.entries[at + 1] = 0;
-        // SAFETY: inside the directory's mapping.
+    /// Fills a batch of directory entries with copy number `n`: writes all
+    /// offsets first, issues a single `SeqCst` fence, then publishes all copy
+    /// numbers (1 fence per section instead of up to 4,096 per-page fences).
+    fn fill_batch(&mut self, pages: &[(u64, u32)], n: CopyNumber) {
+        if pages.is_empty() {
+            return;
+        }
+        // SAFETY: all pages are validated `< MEMORY_PAGES - 1`, inside the
+        // directory's mapping.
         unsafe {
-            let entry = self.directory.1.add(at);
-            entry.write_volatile(0);
+            for &(page, offset) in pages {
+                let at = page as usize * 2;
+                self.directory.1.add(at + 1).write_volatile(offset);
+            }
             std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-            entry.add(1).write_volatile(0);
+            for &(page, _) in pages {
+                let page = page as usize;
+                self.copy_numbers[page] = n;
+                self.directory.1.add(page * 2).write_volatile(u32::from(n));
+            }
+        }
+    }
+
+    /// Empties a batch of directory entries belonging to copy number `expected`:
+    /// clears all numbers first, issues a single `SeqCst` fence, then clears
+    /// the corresponding offsets.
+    fn empty_batch(&mut self, pages: &[u32], expected: CopyNumber) {
+        let mut cleared: Vec<usize> = Vec::new();
+        // SAFETY: pages were populated by `fill`/`fill_batch` inside the mapping.
+        unsafe {
+            for &page in pages {
+                let p = page as usize;
+                if self.copy_numbers[p] == expected {
+                    self.copy_numbers[p] = 0;
+                    self.directory.1.add(p * 2).write_volatile(0);
+                    cleared.push(p);
+                }
+            }
+            if !cleared.is_empty() {
+                std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+                for p in cleared {
+                    self.directory.1.add(p * 2 + 1).write_volatile(0);
+                }
+            }
         }
     }
 
@@ -367,22 +486,29 @@ impl Memory {
     /// copy was named longest ago, if that was [`IDLE_FRAMES`] or more ago.
     fn number(&mut self) -> Option<usize> {
         if let Some(n) = self.free.pop() {
-            return Some(n as usize);
+            return Some(usize::from(n));
         }
         if self.copies.len() < COPIES as usize {
             self.copies.push(None);
             return Some(self.copies.len() - 1);
         }
-        let n = self
-            .copies
-            .iter()
-            .enumerate()
-            .filter_map(|(n, c)| c.as_ref().map(|c| (n, c)))
-            .filter(|(_, c)| c.used.get() + IDLE_FRAMES <= self.now)
-            .min_by_key(|(_, c)| c.used.get())
-            .map(|(n, _)| n)?;
+        if self.idle_candidates_frame != self.now {
+            collect_idle_candidates(
+                self.copies
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(n, c)| c.as_ref().map(|c| (n, c.used.get()))),
+                self.now,
+                &mut self.idle_candidates,
+            );
+            self.idle_candidates_frame = self.now;
+        }
+        let (candidates, copies) = (&mut self.idle_candidates, &self.copies);
+        let n = take_idle_candidate(candidates, self.now, |n| {
+            copies.get(n).and_then(Option::as_ref).map(|c| c.used.get())
+        })?;
         self.give_back(n);
-        self.free.pop().map(|n| n as usize)
+        self.free.pop().map(usize::from)
     }
 
     /// Takes number `n` (an index) from its copy: the directory pages that
@@ -391,47 +517,80 @@ impl Memory {
     /// next brought up to date, and the copy is let go by its other holders
     /// in their time.
     fn give_back(&mut self, n: usize) {
-        let Some(c) = self.copies.get_mut(n).and_then(Option::take) else {
-            return;
-        };
-        for &page in &c.pages {
-            if self.entry(u64::from(page)).0 == n as u32 + 1 {
-                self.empty(u64::from(page));
-            }
-        }
+        drop(self.take_back(n));
+    }
+
+    /// [`Memory::give_back`], with the copy that had the number.
+    fn take_back(&mut self, n: usize) -> Option<Numbered> {
+        let c = self.copies.get_mut(n).and_then(Option::take)?;
+        let number = CopyNumber::try_from(n + 1).expect("copy number is bounded by COPIES");
+        self.empty_batch(&c.pages, number);
         self.by_shadow.remove(&c.key());
-        self.free.push(n as u32);
+        self.free
+            .push(CopyNumber::try_from(n).expect("copy index is bounded by COPIES"));
         GIVEN_BACK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(c)
+    }
+
+    /// Takes the numbers from the copies only this table still holds
+    /// ([`orphaned`]) and gives the copies to the caller, who lets them go
+    /// with the table's lock let go. A number was given back only for
+    /// another copy once all [`COPIES`] were out: until then the copy of a
+    /// buffer the title released long ago stayed here, with its host
+    /// buffers, and no other holder was left to free it.
+    fn orphans(&mut self) -> Vec<Arc<Shadow>> {
+        let now = self.now;
+        let numbers: Vec<usize> = self
+            .copies
+            .iter()
+            .enumerate()
+            .filter_map(|(n, c)| c.as_ref().map(|c| (n, c)))
+            .filter(|(_, c)| orphaned(Arc::strong_count(&c.shadow), c.used.get(), now))
+            .map(|(n, _)| n)
+            .collect();
+        let gone: Vec<Arc<Shadow>> = numbers.into_iter().filter_map(|n| self.take_back(n)).map(|c| c.shadow).collect();
+        if !gone.is_empty() {
+            // No number was handed out, but the view heaps' slots of these
+            // show the null view from their next look on (`ready`): a slot
+            // keeps the buffer it views.
+            self.handed += 1;
+            ORPHANS[0].fetch_add(gone.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            ORPHANS[1].fetch_add(gone.iter().map(|s| s.span().1).sum::<u64>(), std::sync::atomic::Ordering::Relaxed);
+        }
+        gone
     }
 
     /// The pages shaders found empty since the last frame: each gets its
     /// copy now.
     fn take_faults(&mut self) {
-        let mut pages = Vec::new();
+        self.fault_pages.clear();
         for i in 1..MEMORY_FAULTS as usize {
             // SAFETY: inside the faults' mapping; the GPU may be writing, a
             // number missed now is written again next frame.
             let at = unsafe { self.faults.1.add(i) };
             // SAFETY: as above.
             let page = unsafe { at.read_volatile() };
+            record_fault_page(&mut self.fault_pages, page);
             if page != 0 {
-                pages.push(page);
                 // SAFETY: as above.
                 unsafe { at.write_volatile(0) };
             }
         }
-        if !pages.is_empty() {
+        if !self.fault_pages.is_empty() {
             // Each is an access that read 0 or was dropped.
             static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 50 {
                 tracing::warn!(
-                    pages = pages.len(),
-                    first = format_args!("{:#x}", u64::from(pages[0]) * PAGE),
+                    pages = self.fault_pages.len(),
+                    first = format_args!("{:#x}", u64::from(self.fault_pages[0]) * PAGE),
                     "title memory by address: shaders touched pages that had no copy (those accesses read 0 or were dropped); the copies are made now"
                 );
             }
         }
-        for page in pages {
+        for i in 0..self.fault_pages.len() {
+            let page = self.fault_pages[i];
+            // A real GPU fault always re-checks whether the page became committed.
+            self.refused.remove(&u64::from(page));
             let _ = self.map(u64::from(page) * PAGE);
         }
     }
@@ -444,6 +603,46 @@ impl Memory {
     }
 }
 
+/// Builds a reusable min-heap of copies old enough to be reclaimed.
+/// `Reverse((last, index))` makes the oldest copy, then the lowest index,
+/// come out first, matching the former `min_by_key` scan's behavior.
+fn collect_idle_candidates(
+    used: impl Iterator<Item = (usize, u64)>,
+    now: u64,
+    candidates: &mut BinaryHeap<std::cmp::Reverse<(u64, usize)>>,
+) {
+    let mut entries = std::mem::take(candidates).into_vec();
+    entries.clear();
+    entries.extend(
+        used.filter(|(_, last)| *last + IDLE_FRAMES <= now)
+            .map(|(n, last)| std::cmp::Reverse((last, n))),
+    );
+    *candidates = BinaryHeap::from(entries);
+}
+
+/// Takes the oldest still-idle candidate. A copy may have been named again
+/// or released since the per-frame candidate snapshot was built.
+fn take_idle_candidate(
+    candidates: &mut BinaryHeap<std::cmp::Reverse<(u64, usize)>>,
+    now: u64,
+    mut used: impl FnMut(usize) -> Option<u64>,
+) -> Option<usize> {
+    while let Some(std::cmp::Reverse((_, n))) = candidates.pop() {
+        if used(n).is_some_and(|last| last + IDLE_FRAMES <= now) {
+            return Some(n);
+        }
+    }
+    None
+}
+
+/// Records a nonzero page in the reusable per-frame fault scratch buffer.
+#[inline]
+fn record_fault_page(pages: &mut Vec<u32>, page: u32) {
+    if page != 0 {
+        pages.push(page);
+    }
+}
+
 /// Notes copy `c` named in frame `now`.
 fn c_used(c: &Numbered, now: u64) {
     c.used.set(c.used.get().max(now));
@@ -451,6 +650,16 @@ fn c_used(c: &Numbered, now: u64) {
 
 fn memory() -> std::sync::MutexGuard<'static, Option<Memory>> {
     MEMORY.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Drops the per-heap run record when a title descriptor heap's `HostHeap`
+/// is destroyed (`crate::descriptor::Heap::drop`). Rare enough that the
+/// lock is fine even when `MEMORY` was never made.
+pub(crate) fn forget_heap(host: &HostHeap) {
+    let gone = memory()
+        .as_mut()
+        .and_then(|m| m.heaps.remove(&(std::ptr::from_ref(host) as usize)));
+    drop(gone);
 }
 
 /// Where the directory is (diagnostics): 0 not made yet, 1 the PC's
@@ -562,130 +771,268 @@ pub(crate) fn ready(
     constants: &[u32],
     writes: bool,
 ) -> Option<Ready> {
-    let mut guard = memory();
-    if guard.is_none() {
-        *guard = Memory::new();
-    }
-    let m = guard.as_mut()?;
     let frame = crate::frame::current();
-    m.now = frame;
-    if m.frame != frame {
-        m.frame = frame;
-        m.refused.clear();
-        m.take_faults();
-    }
-    for &address in addresses {
-        m.name(address);
-    }
-    // A title address in two constants (low dword, then bits 32 to 39), or
-    // in one in 256-byte units. A constant that only looks like one names
-    // memory nothing reads; one that is not the title's memory is refused.
-    for (i, &c) in constants.iter().enumerate() {
-        if let Some(&high) = constants.get(i + 1)
-            && (1..=0xFF).contains(&high)
-            && c >= 0x1_0000
-        {
-            m.name(u64::from(c) | u64::from(high) << 32);
+    let mut to_refresh: Vec<(Arc<Shadow>, u64, u64)> = Vec::new();
+    let mut to_write: Vec<(Arc<Shadow>, u64, u64)> = Vec::new();
+    // Declared outside the lock scope: dropped after `guard` releases `MEMORY`.
+    let mut let_go = LetGo(Vec::new());
+    let (directory_gpu, faults_gpu, base, keep_buffers) = {
+        let mut guard = memory();
+        if guard.is_none() {
+            *guard = Memory::new();
         }
-        if c >= 0x0100_0000 {
-            m.name(u64::from(c) << 8);
-        }
-    }
-    let key = std::ptr::from_ref(heap) as usize;
-    if !m.heaps.contains_key(&key) {
-        // Held for the heap's life: not given back with a list's slots.
-        let base = heap.dynamic(COPIES + 1)?;
-        heap.null_raw_uav_at(base);
-        m.heaps.insert(key, HeapRun { base, shown: Vec::new(), handed: 0 });
-    }
-    let (handed, copies) = (m.handed, &m.copies);
-    let run = m.heaps.get_mut(&key)?;
-    if run.handed != handed {
-        // Slots of numbers handed out (or given back) since: the copy that
-        // has the number now, or the null view.
-        run.shown.resize(copies.len(), 0);
-        for (n, c) in copies.iter().enumerate() {
-            let id = c.as_ref().map_or(0, |c| c.id);
-            if run.shown[n] == id {
-                continue;
+        let m = guard.as_mut()?;
+        m.now = frame;
+        if m.frame != frame {
+            m.frame = frame;
+            // Retain `refused` across frames so float root constants don't trigger
+            // 2x `VirtualQuery` syscalls every frame; periodically prune/refresh it.
+            if frame.saturating_sub(m.refused_cleared) >= 64 || m.refused.len() > 16_384 {
+                m.refused.clear();
+                m.refused_cleared = frame;
             }
-            match c {
-                Some(c) => {
-                    let (_, len) = c.span();
-                    let at = c.section.map_or(0, |s| s.0);
-                    heap.raw_uav_at(run.base + 1 + n as u32, &c.shadow.buffer, at, len);
+            m.take_faults();
+            if orphans_let_go() {
+                let_go.0.extend(m.orphans());
+            }
+        }
+        for &address in addresses {
+            m.refused.remove(&(address / PAGE));
+            m.name(address);
+        }
+        // A title address in two constants (low dword, then bits 32 to 39), or
+        // in one in 256-byte units. A constant that only looks like one names
+        // memory nothing reads; one that is not the title's memory is refused.
+        for (i, &c) in constants.iter().enumerate() {
+            if let Some(&high) = constants.get(i + 1)
+                && (1..=0xFF).contains(&high)
+                && c >= 0x1_0000
+            {
+                m.name(u64::from(c) | u64::from(high) << 32);
+            }
+            if c >= 0x0100_0000 {
+                m.name(u64::from(c) << 8);
+            }
+        }
+        let key = std::ptr::from_ref(heap) as usize;
+        if !m.heaps.contains_key(&key) {
+            // Held for the heap's life: not given back with a list's slots.
+            let base = heap.dynamic(COPIES + 1)?;
+            heap.null_raw_uav_at(base);
+            m.heaps.insert(key, HeapRun { base, shown: Vec::new(), handed: 0 });
+        }
+        let (handed, copies) = (m.handed, &m.copies);
+        let run = m.heaps.get_mut(&key)?;
+        if run.handed != handed {
+            // Slots of numbers handed out (or given back) since: the copy that
+            // has the number now, or the null view.
+            run.shown.resize(copies.len(), 0);
+            for (n, c) in copies.iter().enumerate() {
+                let id = c.as_ref().map_or(0, |c| c.id);
+                if run.shown[n] == id {
+                    continue;
                 }
-                None => heap.null_raw_uav_at(run.base + 1 + n as u32),
-            }
-            run.shown[n] = id;
-        }
-        run.handed = handed;
-    }
-    let base = run.base;
-    const READ: usize = usize::MAX - 0x6d;
-    let first_read = list.first_use(READ);
-    // Each copy once per list, whichever list numbered it. The title records
-    // its lists on several threads, so a copy can be numbered by another list
-    // (or by the frame's fault notes) after this list's first dispatch: this
-    // list's shaders reach it through the directory all the same, and a copy
-    // it has not brought up to date, or not declared written, would be read
-    // as it stands and its stores never looked for. Keyed by hand-out (a
-    // number given back and handed out again is another copy), and looked
-    // over only when numbers were handed out since the list last looked.
-    // Keys: bits 63 and 62 set, then the kind in bits 61..59, apart from
-    // textures' and the others'.
-    //
-    // Not every numbered copy: not one nothing named in the last
-    // [`IDLE_FRAMES`] frames (by a root view, a constant or a fault). Before,
-    // every list with such a shader brought all of them up to date: the 1,023
-    // copies of one run, over 4 GB a list, most of the 31 GB a frame asked of
-    // the refreshes.
-    // shortcut: a shader that reaches a page of an idle copy through a
-    // pointer it read (no root view, no constant, no fault: the page has its
-    // copy) reads it as it stands; the copy is brought up to date again once
-    // something names it.
-    let key = |kind: usize, value: u64| 3 << 62 | kind << 59 | (value as usize & ((1 << 59) - 1));
-    let looks = [(0, 2, true), (1, 3, writes)];
-    let now = m.now;
-    for (epoch, each, wanted) in looks {
-        if !wanted || !list.first_use(key(epoch, m.handed)) {
-            continue;
-        }
-        let count = |w: usize, bytes: u64| {
-            WHOLE[w].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            WHOLE[w + 1].fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
-        };
-        if each == 2 {
-            WHOLE[W_LISTS].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
-        for c in m.copies.iter().flatten() {
-            if !list.first_use(key(each, c.id)) {
-                continue;
-            }
-            let (start, len) = c.span();
-            if c.used.get() + IDLE_FRAMES <= now {
-                if each == 2 {
-                    count(W_IDLE, len);
+                match c {
+                    Some(c) => {
+                        let (_, len) = c.span();
+                        let at = c.section.map_or(0, |s| s.0);
+                        heap.raw_uav_at(run.base + 1 + n as u32, &c.shadow.buffer, at, len);
+                    }
+                    None => heap.null_raw_uav_at(run.base + 1 + n as u32),
                 }
+                run.shown[n] = id;
+            }
+            run.handed = handed;
+        }
+        let base = run.base;
+        const READ: usize = usize::MAX - 0x6d;
+        let first_read = list.first_use(READ);
+        let key = |kind: usize, value: u64| 3 << 62 | kind << 59 | (value as usize & ((1 << 59) - 1));
+        let looks = [(0, 2, true), (1, 3, writes)];
+        let now = m.now;
+        for (epoch, each, wanted) in looks {
+            if !wanted || !list.first_use(key(epoch, m.handed)) {
                 continue;
             }
+            let count = |w: usize, bytes: u64| {
+                WHOLE[w].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                WHOLE[w + 1].fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+            };
             if each == 2 {
-                count(W_REFRESHED, len);
-                c.shadow.refresh(list, start, len, Ask::sizeless(Who::RtWhole));
-            } else if c.shadow.uploaded() {
-                // A buffer object the title made for the CPU to write and the
-                // GPU to read: that a program storing by address could reach
-                // its copy through the directory is not a write of it
-                // (counted).
-                crate::bufobj::directory_declared();
-            } else {
-                c.shadow.gpu_writes(list, start, len);
+                WHOLE[W_LISTS].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            for c in m.copies.iter().flatten() {
+                if !list.first_use(key(each, c.id)) {
+                    continue;
+                }
+                let (start, len) = c.span();
+                if c.used.get() + IDLE_FRAMES <= now {
+                    if each == 2 {
+                        count(W_IDLE, len);
+                    }
+                    continue;
+                }
+                if each == 2 {
+                    count(W_REFRESHED, len);
+                    to_refresh.push((c.shadow.clone(), start, len));
+                } else if c.shadow.uploaded() {
+                    crate::bufobj::directory_declared();
+                } else {
+                    to_write.push((c.shadow.clone(), start, len));
+                }
             }
         }
+        let keep = first_read.then(|| (m.directory.0.clone(), m.faults.0.clone()));
+        (m.directory.2, m.faults.2, base, keep)
+    };
+    // Perform shadow refreshes, write declarations, and list keeps after
+    // releasing `MEMORY` so concurrent RT dispatches don't serialize on them.
+    for (shadow, start, len) in to_refresh {
+        shadow.refresh(list, start, len, Ask::sizeless(Who::RtWhole));
     }
-    if first_read {
-        list.keep(&m.directory.0);
-        list.keep(&m.faults.0);
+    for (shadow, start, len) in to_write {
+        shadow.gpu_writes(list, start, len);
     }
-    Some(Ready { directory: m.directory.2, faults: m.faults.2, base })
+    if let Some((dir, faults)) = keep_buffers {
+        list.keep(&dir);
+        list.keep(&faults);
+    }
+    Some(Ready { directory: directory_gpu, faults: faults_gpu, base })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A numbered copy another holder still has (the table that hands it
+    /// out, a list that reads it) keeps its number however long ago it was
+    /// named: its pages stay as shaders reach them.
+    #[test]
+    fn a_numbered_copy_another_holder_has_keeps_its_number() {
+        for holders in [2, 3, 64] {
+            assert!(!orphaned(holders, 0, 0), "{holders} holders, named this frame");
+            assert!(!orphaned(holders, 0, IDLE_FRAMES), "{holders} holders, idle");
+            assert!(!orphaned(holders, 0, u64::from(u32::MAX)), "{holders} holders, idle for a run");
+        }
+    }
+
+    /// One only the table holds goes once nothing named it for
+    /// [`IDLE_FRAMES`] frames, and not a frame earlier: the lists recorded
+    /// while it was named have run by then.
+    #[test]
+    fn a_numbered_copy_only_the_table_holds_goes_once_idle() {
+        let used = 100;
+        for now in used..used + IDLE_FRAMES {
+            assert!(!orphaned(1, used, now), "named in frame {used}, asked in frame {now}");
+        }
+        assert!(orphaned(1, used, used + IDLE_FRAMES));
+        assert!(orphaned(1, used, used + 10 * IDLE_FRAMES));
+        // Named in a frame after the one asked about (another thread moved
+        // the frame on): not idle.
+        assert!(!orphaned(1, used, used - 1));
+    }
+
+    #[test]
+    fn idle_copy_candidates_are_lru_ordered_with_stable_index_ties() {
+        let used = [100, 104, 100, 105, 99];
+        let mut candidates = BinaryHeap::with_capacity(used.len());
+
+        collect_idle_candidates(used.iter().copied().enumerate(), 112, &mut candidates);
+        let reclaimed: Vec<usize> =
+            std::iter::from_fn(|| candidates.pop().map(|std::cmp::Reverse((_, n))| n)).collect();
+        assert_eq!(reclaimed, [4, 0, 2, 1]);
+    }
+
+    #[test]
+    fn idle_copy_candidates_skip_copies_named_again_after_snapshot() {
+        let mut used = [Some(100), Some(99), None];
+        let mut candidates = BinaryHeap::with_capacity(used.len());
+
+        collect_idle_candidates(
+            used.iter()
+                .enumerate()
+                .filter_map(|(n, used)| used.map(|used| (n, used))),
+            108,
+            &mut candidates,
+        );
+        used[0] = Some(108);
+
+        assert_eq!(
+            take_idle_candidate(&mut candidates, 108, |n| used[n]),
+            Some(1)
+        );
+        assert_eq!(take_idle_candidate(&mut candidates, 108, |n| used[n]), None);
+    }
+
+    #[test]
+    fn idle_copy_candidate_batch_avoids_repeated_full_table_scans() {
+        let used: Vec<u64> = (0..u64::from(COPIES)).collect();
+        let mut candidates = BinaryHeap::with_capacity(COPIES as usize);
+        let mut scanned = 0;
+        let now = IDLE_FRAMES + u64::from(COPIES);
+
+        collect_idle_candidates(
+            used.iter().copied().enumerate().map(|(n, last)| {
+                scanned += 1;
+                (n, last)
+            }),
+            now,
+            &mut candidates,
+        );
+
+        let mut checked = 0;
+        let mut reclaimed = 0;
+        while take_idle_candidate(&mut candidates, now, |n| {
+            checked += 1;
+            Some(used[n])
+        })
+        .is_some()
+        {
+            reclaimed += 1;
+        }
+
+        assert_eq!(scanned, COPIES as usize);
+        assert_eq!(checked, COPIES as usize);
+        assert_eq!(reclaimed, COPIES as usize);
+    }
+
+    #[test]
+    fn idle_copy_candidate_scratch_handles_a_full_table_without_growth() {
+        let used: Vec<u64> = (0..u64::from(COPIES)).collect();
+        let mut candidates = BinaryHeap::with_capacity(COPIES as usize);
+        let capacity = candidates.capacity();
+
+        for frame in 0..8 {
+            collect_idle_candidates(
+                used.iter().copied().enumerate(),
+                IDLE_FRAMES + u64::from(COPIES) + frame,
+                &mut candidates,
+            );
+            assert_eq!(candidates.len(), COPIES as usize);
+            assert_eq!(candidates.capacity(), capacity);
+        }
+    }
+
+    #[test]
+    fn fault_page_scratch_handles_maximum_faults_without_reallocation() {
+        let mut pages = Vec::with_capacity(MEMORY_FAULTS as usize - 1);
+        let capacity = pages.capacity();
+
+        for frame in 0..8 {
+            pages.clear();
+            for page in 1..MEMORY_FAULTS {
+                record_fault_page(&mut pages, page);
+            }
+            record_fault_page(&mut pages, 0);
+
+            assert_eq!(pages.len(), MEMORY_FAULTS as usize - 1);
+            assert_eq!(pages.first(), Some(&1));
+            assert_eq!(pages.last(), Some(&(MEMORY_FAULTS - 1)));
+            assert_eq!(
+                pages.capacity(),
+                capacity,
+                "frame {frame} must not grow the scratch buffer"
+            );
+        }
+    }
 }

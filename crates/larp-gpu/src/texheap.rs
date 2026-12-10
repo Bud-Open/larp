@@ -23,6 +23,16 @@
 //! same, counted: it is one the title shows. A texture larger than a heap
 //! has a heap of its own, counted.
 //!
+//! A heap that empties is kept, up to a count (`keep_spares`, which
+//! `crate::cardmem` sets by the card's room, `crate::cardmem::spare_blocks`),
+//! and goes back to the driver only past it and only after it has been empty
+//! for [`SPARE_GRACE_MS`] (`release_aged_spares`). A heap given back the
+//! moment its last texture went was followed, seconds later, by a read of the
+//! title's inside the range given back and a device removal; the title on
+//! the console cuts its textures from ranges it owns, where a late read of
+//! a texture gone finds old data and never faults. Kept heaps are counted
+//! with the budget's line.
+//!
 //! A texture that takes 128 KiB or less at the default 64 KiB is placed
 //! on 4 KiB instead where the host allows it and it then takes less
 //! (`d3d12ma/shim.cpp` `on_4k`): the title streams tens of thousands of
@@ -39,13 +49,20 @@
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC, D3D12_RESOURCE_STATES, ID3D12Resource};
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
 use windows::core::{HRESULT, Interface};
 
 unsafe extern "C" {
-    fn larp_d3d12ma_create(device: *mut c_void, adapter: *mut c_void, block: u64, heaps: *mut *mut c_void) -> HRESULT;
+    fn larp_d3d12ma_create(
+        device: *mut c_void,
+        adapter: *mut c_void,
+        block: u64,
+        try_4k: i32,
+        heaps: *mut *mut c_void,
+    ) -> HRESULT;
     fn larp_d3d12ma_texture(
         heaps: *mut c_void,
         device: *mut c_void,
@@ -58,7 +75,9 @@ unsafe extern "C" {
         saved: *mut u64,
     ) -> HRESULT;
     fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
-    fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
+    fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64, spare: *mut u64);
+    fn larp_d3d12ma_spares(heaps: *mut c_void, count: u64);
+    fn larp_d3d12ma_release_aged(heaps: *mut c_void, min_age_ms: u64);
 }
 
 /// The size of a heap of the pools': textures of up to this are cut from
@@ -75,6 +94,11 @@ unsafe impl Sync for Allocator {}
 
 static ALLOCATOR: OnceLock<Option<Allocator>> = OnceLock::new();
 
+/// How many empty heaps each pool keeps, as last said by [`keep_spares`];
+/// the allocator takes it at its making, which may come after the first
+/// word.
+static SPARES: AtomicU64 = AtomicU64::new(crate::cardmem::SPARES_TIGHT as u64);
+
 fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
     ALLOCATOR
         .get_or_init(|| {
@@ -85,7 +109,15 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
                         .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
                     let mut allocator = std::ptr::null_mut();
-                    larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), BLOCK, &mut allocator).ok()?;
+                    larp_d3d12ma_create(
+                        host.device.as_raw(),
+                        adapter.as_raw(),
+                        BLOCK,
+                        i32::from(!crate::host::on_wine()),
+                        &mut allocator,
+                    )
+                    .ok()?;
+                    larp_d3d12ma_spares(allocator, SPARES.load(Ordering::Relaxed));
                     Ok(Allocator(allocator))
                 })()
             };
@@ -176,16 +208,50 @@ pub(crate) fn bytes() -> Option<[u64; 2]> {
     Some([heaps, taken])
 }
 
-/// The pools' heaps, their count and bytes, and the bytes of all the
-/// allocator's heaps (the rest are heaps of one texture); `None` before
-/// the first texture. A pass over the heaps: for a line, not a frame.
-pub(crate) fn blocks() -> Option<[u64; 3]> {
+/// The pools' heaps, their count and bytes, the bytes of all the
+/// allocator's heaps (the rest are heaps of one texture), and how many of
+/// the pools' heaps are empty and kept; `None` before the first texture. A
+/// pass over the heaps: for a line, not a frame.
+pub(crate) fn blocks() -> Option<[u64; 4]> {
     let allocator = ALLOCATOR.get()?.as_ref()?;
-    let (mut count, mut pooled, mut all, mut taken) = (0u64, 0u64, 0u64, 0u64);
+    let (mut count, mut pooled, mut spare, mut all, mut taken) = (0u64, 0u64, 0u64, 0u64, 0u64);
     // SAFETY: the allocator is live for the run; the out pointers are ours.
     unsafe {
-        larp_d3d12ma_blocks(allocator.0, &mut count, &mut pooled);
+        larp_d3d12ma_blocks(allocator.0, &mut count, &mut pooled, &mut spare);
         larp_d3d12ma_bytes(allocator.0, &mut all, &mut taken);
     }
-    Some([count, pooled, all])
+    Some([count, pooled, all, spare])
+}
+
+/// Says how many empty heaps each of the pools keeps. The pools give back
+/// no heap when it empties; the ones past the count go back in
+/// [`release_aged_spares`], once they have been empty for
+/// [`SPARE_GRACE_MS`]. The number is `crate::cardmem::spare_blocks`'s. Said
+/// once a frame, and passed on to the pools only when it changes: their
+/// locks are not taken every frame.
+pub(crate) fn keep_spares(count: usize) {
+    if SPARES.swap(count as u64, Ordering::Relaxed) == count as u64 {
+        return;
+    }
+    let Some(allocator) = ALLOCATOR.get().and_then(Option::as_ref) else { return };
+    // SAFETY: the allocator is live for the run.
+    unsafe { larp_d3d12ma_spares(allocator.0, count as u64) };
+}
+
+/// How long an empty heap past the spares waits before it goes back to the
+/// driver. The title's late reads (an indirect execution) have come 5 s and
+/// more after the texture they read was destroyed, so a heap that has just
+/// emptied must still be there; 10 s is twice that.
+const SPARE_GRACE_MS: u64 = 10_000;
+
+/// Gives back to the driver the pools' empty heaps past the spares that
+/// have been empty for [`SPARE_GRACE_MS`], the oldest first. Said once a
+/// frame after [`keep_spares`]; a pool with no more empty heaps than its
+/// spares takes only a read lock.
+pub(crate) fn release_aged_spares() {
+    let Some(allocator) = ALLOCATOR.get().and_then(Option::as_ref) else {
+        return;
+    };
+    // SAFETY: the allocator is live for the run.
+    unsafe { larp_d3d12ma_release_aged(allocator.0, SPARE_GRACE_MS) };
 }

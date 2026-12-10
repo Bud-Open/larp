@@ -69,6 +69,50 @@ pub enum Atom {
     Constant(u64),
 }
 
+/// How a [`Bool`] was first made from others by the mask code (`LARP_MASK_RECIPES=1`):
+/// lowering may build it so, one i1 operation over its operands, where that takes fewer
+/// operations than one per decision node (a folded EXEC test, "low half OR high half", whose
+/// node order interleaves the two halves' compares). The same function either way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Recipe {
+    And(Bool, Bool),
+    Or(Bool, Bool),
+    Xor(Bool, Bool),
+    Not(Bool),
+    /// if first then second else third.
+    Ite(Bool, Bool, Bool),
+}
+
+impl Recipe {
+    pub fn operands(self) -> Vec<Bool> {
+        match self {
+            Recipe::And(a, b) | Recipe::Or(a, b) | Recipe::Xor(a, b) => vec![a, b],
+            Recipe::Not(a) => vec![a],
+            Recipe::Ite(f, g, h) => vec![f, g, h],
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_MASK_RECIPES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether [`Recipe`]s are kept and used: only with `LARP_MASK_RECIPES=1` (opt-in, off by
+/// default; part of the shader cache's key). Exact: a recipe is the same boolean function as
+/// the decision nodes.
+pub fn mask_recipes() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_MASK_RECIPES.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_MASK_RECIPES").is_some_and(|v| v == "1"))
+}
+
+/// How deep [`Bools::given`] and lowering follow recipes before they take the nodes.
+pub const RECIPE_DEPTH: usize = 64;
+
 impl Atom {
     /// The values the atom's lane bit is read from: one, both dwords of an
     /// opaque mask, none for a constant.
@@ -87,13 +131,20 @@ impl Atom {
 pub struct Bools {
     /// (variable, low, high); nodes 0 and 1 are the constants.
     nodes: Vec<(u32, Bool, Bool)>,
-    unique: Map<(u32, Bool, Bool), Bool>,
-    memo: Map<(Bool, Bool, Bool), Bool>,
+    /// Intrusive hash-chain next pointer per node (`u32::MAX` = end).
+    next: Vec<u32>,
+    /// Power-of-two bucket heads into [`Self::nodes`] (`u32::MAX` = empty).
+    buckets: Vec<u32>,
+    /// Direct-mapped CUDD-style `ite(f, g, h) -> r` cache (power-of-two length).
+    ite_cache: Vec<(Bool, Bool, Bool, Bool)>,
     atoms: Vec<Atom>,
     /// Reverse-postorder index of the block that defines each atom.
     born: Vec<usize>,
     ids: Map<Atom, u32>,
     overflow: bool,
+    /// See [`Recipe`]; kept only when `record`.
+    recipes: Map<Bool, Recipe>,
+    record: bool,
 }
 
 /// The tables below have small integer keys; SipHash dominated run time.
@@ -106,7 +157,7 @@ struct Fx(u64);
 
 impl Hasher for Fx {
     fn finish(&self) -> u64 {
-        self.0
+        self.0.rotate_left(26)
     }
 
     fn write(&mut self, bytes: &[u8]) {
@@ -142,6 +193,26 @@ pub struct Meets {
     none: Set<Box<[u32]>>,
 }
 
+const ITE_EMPTY: (Bool, Bool, Bool, Bool) = (Bool(u32::MAX), Bool(0), Bool(0), Bool(0));
+const ITE_INIT_LEN: usize = 1 << 11; // 2048 slots (32 KiB)
+const ITE_MAX_LEN: usize = 1 << 19;  // 524288 slots (8 MiB)
+
+#[inline]
+fn hash_node(v: u32, lo: Bool, hi: Bool) -> usize {
+    let mut h = (v as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    h ^= (lo.0 as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h ^= (hi.0 as u64).wrapping_mul(0x94D0_49BB_1331_11EB);
+    (h ^ (h >> 31)) as usize
+}
+
+#[inline]
+fn hash_ite(f: Bool, g: Bool, h: Bool) -> usize {
+    let mut x = (f.0 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    x ^= (g.0 as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x ^= (h.0 as u64).wrapping_mul(0x94D0_49BB_1331_11EB);
+    (x ^ (x >> 31)) as usize
+}
+
 impl Bools {
     fn new() -> Self {
         Bools {
@@ -149,19 +220,40 @@ impl Bools {
                 (TERMINAL, Bool::FALSE, Bool::FALSE),
                 (TERMINAL, Bool::TRUE, Bool::TRUE),
             ],
-            unique: Map::default(),
-            memo: Map::default(),
+            next: vec![u32::MAX, u32::MAX],
+            buckets: vec![u32::MAX; 256],
+            ite_cache: vec![ITE_EMPTY; ITE_INIT_LEN],
             atoms: Vec::new(),
             born: Vec::new(),
             ids: Map::default(),
             overflow: false,
+            recipes: Map::default(),
+            record: mask_recipes(),
         }
+    }
+
+    fn clear(&mut self) {
+        self.nodes.clear();
+        self.nodes.push((TERMINAL, Bool::FALSE, Bool::FALSE));
+        self.nodes.push((TERMINAL, Bool::TRUE, Bool::TRUE));
+        self.next.clear();
+        self.next.push(u32::MAX);
+        self.next.push(u32::MAX);
+        self.buckets.fill(u32::MAX);
+        self.ite_cache.fill(ITE_EMPTY);
+        self.atoms.clear();
+        self.born.clear();
+        self.ids.clear();
+        self.overflow = false;
+        self.recipes.clear();
+        self.record = mask_recipes();
     }
 
     /// An empty table that has a variable for each atom of `self`, a later atom nearer
     /// the root (here, it is the other way round).
     fn reversed(&self) -> Self {
         let mut b = Bools::new();
+        b.record = false;
         b.atoms = self.atoms.iter().rev().copied().collect();
         b.born = self.born.iter().rev().copied().collect();
         b.ids = b.atoms.iter().enumerate().map(|(v, &a)| (a, v as u32)).collect();
@@ -172,12 +264,15 @@ impl Bools {
     fn same_nodes(&self) -> Self {
         Bools {
             nodes: self.nodes.clone(),
-            unique: self.unique.clone(),
-            memo: Map::default(),
+            next: self.next.clone(),
+            buckets: self.buckets.clone(),
+            ite_cache: vec![ITE_EMPTY; ITE_INIT_LEN],
             atoms: self.atoms.clone(),
             born: self.born.clone(),
             ids: self.ids.clone(),
             overflow: self.overflow,
+            recipes: Map::default(),
+            record: false,
         }
     }
 
@@ -216,14 +311,15 @@ impl Bools {
     }
 
     fn vars(&self, b: Bool) -> Vec<u32> {
-        let (mut seen, mut vars, mut stack) = (Vec::new(), Vec::new(), vec![b]);
+        let mut seen: Set<Bool> = Set::default();
+        let mut have: Set<u32> = Set::default();
+        let (mut vars, mut stack) = (Vec::new(), vec![b]);
         while let Some(b) = stack.pop() {
             let (v, lo, hi) = self.nodes[b.0 as usize];
-            if v == TERMINAL || seen.contains(&b) {
+            if v == TERMINAL || !seen.insert(b) {
                 continue;
             }
-            seen.push(b);
-            if !vars.contains(&v) {
+            if have.insert(v) {
                 vars.push(v);
             }
             stack.extend([lo, hi]);
@@ -240,22 +336,52 @@ impl Bools {
         self.mk(v, Bool::FALSE, Bool::TRUE)
     }
 
+    fn grow_buckets(&mut self) {
+        let new_len = self.buckets.len() * 2;
+        self.buckets.clear();
+        self.buckets.resize(new_len, u32::MAX);
+        let mask = new_len - 1;
+        for idx in 2..self.nodes.len() {
+            let (v, lo, hi) = self.nodes[idx];
+            let b = hash_node(v, lo, hi) & mask;
+            self.next[idx] = self.buckets[b];
+            self.buckets[b] = idx as u32;
+        }
+        if self.ite_cache.len() < ITE_MAX_LEN && self.nodes.len() > self.ite_cache.len() / 2 {
+            let new_ite = (self.ite_cache.len() * 2).min(ITE_MAX_LEN);
+            self.ite_cache.clear();
+            self.ite_cache.resize(new_ite, ITE_EMPTY);
+        }
+    }
+
     fn mk(&mut self, v: u32, lo: Bool, hi: Bool) -> Bool {
         if lo == hi {
             return lo;
         }
-        if let Some(&b) = self.unique.get(&(v, lo, hi)) {
-            return b;
+        let h = hash_node(v, lo, hi);
+        let mask = self.buckets.len() - 1;
+        let mut cur = self.buckets[h & mask];
+        while cur != u32::MAX {
+            let entry = self.nodes[cur as usize];
+            if entry.0 == v && entry.1 == lo && entry.2 == hi {
+                return Bool(cur);
+            }
+            cur = self.next[cur as usize];
         }
         if self.nodes.len() >= MAX_NODES {
             // The caller fails once it sees `overflow`.
             self.overflow = true;
             return Bool::FALSE;
         }
-        let b = Bool(self.nodes.len() as u32);
+        if self.nodes.len() > self.buckets.len() {
+            self.grow_buckets();
+        }
+        let idx = self.nodes.len() as u32;
+        let b = h & (self.buckets.len() - 1);
         self.nodes.push((v, lo, hi));
-        self.unique.insert((v, lo, hi), b);
-        b
+        self.next.push(self.buckets[b]);
+        self.buckets[b] = idx;
+        Bool(idx)
     }
 
     /// Cofactors of `b` for `v`, which is `b`'s top variable or above it.
@@ -276,8 +402,10 @@ impl Bools {
         if (g, h) == (Bool::TRUE, Bool::FALSE) {
             return f;
         }
-        if let Some(&r) = self.memo.get(&(f, g, h)) {
-            return r;
+        let slot_idx = hash_ite(f, g, h) & (self.ite_cache.len() - 1);
+        let cached = self.ite_cache[slot_idx];
+        if cached.0 == f && cached.1 == g && cached.2 == h {
+            return cached.3;
         }
         let top = |b: Bool| self.nodes[b.0 as usize].0;
         let v = top(f).min(top(g)).min(top(h));
@@ -285,25 +413,65 @@ impl Bools {
         let lo = self.ite(f0, g0, h0);
         let hi = self.ite(f1, g1, h1);
         let r = self.mk(v, lo, hi);
-        self.memo.insert((f, g, h), r);
+        let idx = hash_ite(f, g, h) & (self.ite_cache.len() - 1);
+        self.ite_cache[idx] = (f, g, h, r);
+        r
+    }
+
+    /// The recipe `b` was first made by, if kept.
+    pub fn recipe(&self, b: Bool) -> Option<Recipe> {
+        self.recipes.get(&b).copied()
+    }
+
+    /// The number of decision nodes of `b` and the variables it tests, sorted.
+    pub fn shape(&self, b: Bool) -> (usize, Vec<u32>) {
+        let mut seen: Set<Bool> = Default::default();
+        let (mut vars, mut stack) = (Vec::new(), vec![b]);
+        while let Some(b) = stack.pop() {
+            let (v, lo, hi) = self.nodes[b.0 as usize];
+            if v == TERMINAL || !seen.insert(b) {
+                continue;
+            }
+            vars.push(v);
+            stack.extend([lo, hi]);
+        }
+        vars.sort_unstable();
+        vars.dedup();
+        (seen.len(), vars)
+    }
+
+    fn note(&mut self, r: Bool, recipe: Recipe) -> Bool {
+        if self.record && r.0 > 1 {
+            self.recipes.entry(r).or_insert(recipe);
+        }
         r
     }
 
     pub(crate) fn and(&mut self, a: Bool, b: Bool) -> Bool {
-        self.ite(a, b, Bool::FALSE)
+        let r = self.ite(a, b, Bool::FALSE);
+        self.note(r, Recipe::And(a, b))
     }
 
     pub(crate) fn or(&mut self, a: Bool, b: Bool) -> Bool {
-        self.ite(a, Bool::TRUE, b)
+        let r = self.ite(a, Bool::TRUE, b);
+        self.note(r, Recipe::Or(a, b))
     }
 
     pub(crate) fn not(&mut self, a: Bool) -> Bool {
-        self.ite(a, Bool::FALSE, Bool::TRUE)
+        let r = self.ite(a, Bool::FALSE, Bool::TRUE);
+        self.note(r, Recipe::Not(a))
     }
 
     pub(crate) fn xor(&mut self, a: Bool, b: Bool) -> Bool {
-        let nb = self.not(b);
-        self.ite(a, nb, b)
+        let nb = self.ite(b, Bool::FALSE, Bool::TRUE);
+        let r = self.ite(a, nb, b);
+        self.note(r, Recipe::Xor(a, b))
+    }
+
+    /// [`Self::ite`] for the mask code: keeps the recipe.
+    fn select(&mut self, f: Bool, g: Bool, h: Bool) -> Bool {
+        let r = self.ite(f, g, h);
+        self.note(r, Recipe::Ite(f, g, h))
     }
 
     /// Whether some lane can satisfy every `(b, holds)` of `all` at once:
@@ -405,8 +573,8 @@ impl Bools {
     }
 
     pub(crate) fn implies(&mut self, a: Bool, b: Bool) -> bool {
-        let nb = self.not(b);
-        self.and(a, nb) == Bool::FALSE
+        let nb = self.ite(b, Bool::FALSE, Bool::TRUE);
+        self.ite(a, nb, Bool::FALSE) == Bool::FALSE
     }
 
     /// `b` with every atom born at reverse-postorder index `from` or later
@@ -422,7 +590,7 @@ impl Bools {
         let lo = self.forget(lo, from, memo);
         let hi = self.forget(hi, from, memo);
         let r = if self.born[v as usize] >= from {
-            self.or(lo, hi)
+            self.ite(lo, Bool::TRUE, hi)
         } else {
             self.mk(v, lo, hi)
         };
@@ -491,14 +659,68 @@ impl Bools {
     }
 
     /// `b` with each atom that `known` decides replaced by its value.
-    fn given(&mut self, mut b: Bool, known: Bool) -> Bool {
+    fn given(&mut self, b: Bool, known: Bool) -> Bool {
+        if self.record {
+            return self.given_recipe(b, known, &mut Map::default(), 0);
+        }
+        self.given_nodes(b, known)
+    }
+
+    /// [`Self::given`] through `b`'s recipe, so the result keeps one: restricting atoms to
+    /// constants commutes with every boolean operation, so the operands given `known` make
+    /// the same function.
+    fn given_recipe(&mut self, b: Bool, known: Bool, memo: &mut Map<Bool, Bool>, depth: usize) -> Bool {
+        if b == Bool::TRUE || b == Bool::FALSE {
+            return b;
+        }
+        if let Some(&r) = memo.get(&b) {
+            return r;
+        }
+        let r = match self.recipes.get(&b).copied() {
+            Some(rc) if depth < RECIPE_DEPTH => {
+                let mut g = |x: Bool, s: &mut Self| s.given_recipe(x, known, memo, depth + 1);
+                match rc {
+                    Recipe::And(x, y) => {
+                        let (x, y) = (g(x, self), g(y, self));
+                        self.and(x, y)
+                    }
+                    Recipe::Or(x, y) => {
+                        let (x, y) = (g(x, self), g(y, self));
+                        self.or(x, y)
+                    }
+                    Recipe::Xor(x, y) => {
+                        let (x, y) = (g(x, self), g(y, self));
+                        self.xor(x, y)
+                    }
+                    Recipe::Not(x) => {
+                        let x = g(x, self);
+                        self.not(x)
+                    }
+                    Recipe::Ite(f, x, y) => {
+                        let (f, x, y) = (g(f, self), g(x, self), g(y, self));
+                        self.select(f, x, y)
+                    }
+                }
+            }
+            _ => self.given_nodes(b, known),
+        };
+        #[cfg(test)]
+        assert_eq!(r, self.given_nodes(b, known), "a recipe given what is known is the same function");
+        memo.insert(b, r);
+        r
+    }
+
+    fn given_nodes(&mut self, mut b: Bool, known: Bool) -> Bool {
+        let mut memo: Map<Bool, Bool> = Map::default();
         for v in self.vars(b) {
             let x = self.mk(v, Bool::FALSE, Bool::TRUE);
-            let nx = self.not(x);
+            let nx = self.ite(x, Bool::FALSE, Bool::TRUE);
             if self.implies(known, x) {
-                b = self.restrict(b, v, true, &mut Map::default());
+                memo.clear();
+                b = self.restrict(b, v, true, &mut memo);
             } else if self.implies(known, nx) {
-                b = self.restrict(b, v, false, &mut Map::default());
+                memo.clear();
+                b = self.restrict(b, v, false, &mut memo);
             }
         }
         b
@@ -629,6 +851,28 @@ pub struct Structured {
 }
 
 impl Structured {
+    #[cfg(test)]
+    pub(crate) fn test_with_exits(exits: Vec<LaneExit>) -> Self {
+        let n = exits.len();
+        Structured {
+            bools: Bools::new(),
+            exits,
+            guards: vec![Vec::new(); n],
+            reach: vec![Bool::TRUE; n],
+            masks: HashMap::new(),
+            paired_masks: Map::default(),
+            highs: HashMap::new(),
+            active: HashSet::new(),
+            phi_masks: HashMap::new(),
+            wide: HashSet::new(),
+            wave_any: vec![None; n],
+            scc_some: HashMap::new(),
+            left: HashMap::new(),
+            revived: HashSet::new(),
+            leaks: HashSet::new(),
+        }
+    }
+
     pub(crate) fn mask_bits(&self, low: Value, high: Option<Value>) -> Option<Bool> {
         match high {
             Some(high) => self.paired_masks.get(&(low, high)),
@@ -687,6 +931,11 @@ pub fn structure_wide(program: &Program, wide: &HashSet<usize>) -> Result<Struct
     let _zone = larp_tracy::zone!("shader: structurise");
     let mut l = Lanes::new(program)?;
     l.wide = wide.clone();
+    for &b in wide {
+        if let Some(slot) = l.wide_bits.get_mut(b) {
+            *slot = true;
+        }
+    }
     loop {
         let execs = l.masks_in_order();
         let cond = l.paths()?;
@@ -748,6 +997,8 @@ struct Lanes<'a> {
     active: HashSet<Value>,
     /// See [`Structured::wide`].
     wide: HashSet<usize>,
+    /// Dense O(1) lookup mirror of [`Self::wide`] for [`Self::edge`].
+    wide_bits: Vec<bool>,
     /// SCC values of [`Self::scc_lane`] that are set when EVERY lane's bit is (`s_cmp_eq` of
     /// two masks: "no lane differs"); the others are set when some lane's is.
     scc_every: HashSet<Value>,
@@ -837,6 +1088,7 @@ impl<'a> Lanes<'a> {
             when: vec![None; blocks.len()],
             active: HashSet::new(),
             wide: HashSet::new(),
+            wide_bits: vec![false; blocks.len()],
             scc_every: HashSet::new(),
             wave_any: vec![None; blocks.len()],
             left: vec![None; blocks.len()],
@@ -846,7 +1098,7 @@ impl<'a> Lanes<'a> {
     }
 
     fn reset(&mut self) {
-        self.b = Bools::new();
+        self.b.clear();
         self.masks.clear();
         self.other.clear();
         self.seen.clear();
@@ -929,7 +1181,7 @@ impl<'a> Lanes<'a> {
 
     /// `c` narrowed by the branch at the end of `q` towards one successor.
     fn edge(&mut self, c: Bool, q: usize, taken: bool) -> Bool {
-        if self.wide.contains(&q) {
+        if self.wide_bits.get(q).copied().unwrap_or(false) {
             // the wave's decision: it says nothing about this lane's own bit
             return c;
         }
@@ -1034,10 +1286,12 @@ impl<'a> Lanes<'a> {
         }
         let blocks = &self.p.blocks;
         let b = &mut self.b;
+        let mut gcache: Map<(Bool, Bool), Option<Bool>> = Map::default();
         let guards = blocks
             .iter()
             .enumerate()
             .map(|(n, block)| {
+                let cn = cond[n];
                 block
                     .insts
                     .iter()
@@ -1047,12 +1301,18 @@ impl<'a> Lanes<'a> {
                         | (_, Fields::Sop { .. } | Fields::Sopp { .. } | Fields::Smem { .. }) => {
                             None
                         }
-                        (&Some(e), _) if b.implies(cond[n], e) => None,
-                        (&Some(e), _) => Some(b.given(e, cond[n])),
+                        (&Some(e), _) => *gcache.entry((e, cn)).or_insert_with(|| {
+                            if b.implies(cn, e) {
+                                None
+                            } else {
+                                Some(b.given(e, cn))
+                            }
+                        }),
                     })
                     .collect()
             })
             .collect();
+        let mut when_cache: Map<(Bool, Bool), Bool> = Map::default();
         let exits = blocks
             .iter()
             .enumerate()
@@ -1060,11 +1320,16 @@ impl<'a> Lanes<'a> {
                 Exit::Jump(t) => LaneExit::Jump(t),
                 Exit::End => LaneExit::End,
                 Exit::Indirect => LaneExit::Indirect,
-                Exit::Branch { taken, not_taken } => LaneExit::Branch {
-                    when: b.given(self.when[n].unwrap_or(Bool::FALSE), cond[n]),
-                    taken,
-                    not_taken,
-                },
+                Exit::Branch { taken, not_taken } => {
+                    let w = self.when[n].unwrap_or(Bool::FALSE);
+                    let cn = cond[n];
+                    let when = *when_cache.entry((w, cn)).or_insert_with(|| b.given(w, cn));
+                    LaneExit::Branch {
+                        when,
+                        taken,
+                        not_taken,
+                    }
+                }
             })
             .collect();
         if self.b.overflow {
@@ -1425,7 +1690,7 @@ impl<'a> Lanes<'a> {
                 } else {
                     let born = self.born(scc);
                     let u = self.b.atom(Atom::Uniform(scc), born);
-                    (self.b.ite(u, a, c), None)
+                    (self.b.select(u, a, c), None)
                 }
             }
             _ => {
@@ -1701,25 +1966,42 @@ impl<'a> Lanes<'a> {
     fn paths(&mut self) -> Result<Vec<Bool>, ShaderError> {
         let n = self.p.blocks.len();
         let mut cond = vec![Bool::FALSE; n];
+        let mut changed_at = vec![0u32; n];
+        let mut done_at = vec![0u32; n];
+        let mut stamp = 1u32;
         if let Some(&entry) = self.order.first() {
             cond[entry] = Bool::TRUE;
+            changed_at[entry] = stamp;
         }
+        let mut forget_cache: Map<(Bool, usize), Bool> = Map::default();
+        let mut forget_memo: Map<Bool, Bool> = Map::default();
         for _ in 0..MAX_ROUNDS {
             let mut changed = false;
             for i in 1..self.order.len() {
                 let s = self.order[i];
+                let d = done_at[s];
+                if d != 0 && self.incoming[s].iter().all(|&(q, _)| changed_at[q] < d) {
+                    continue;
+                }
                 let mut c = Bool::FALSE;
                 for k in 0..self.incoming[s].len() {
                     let (q, taken) = self.incoming[s][k];
                     let mut e = self.edge(cond[q], q, taken);
                     if i <= self.index[q] {
-                        e = self.b.forget(e, i, &mut Map::default());
+                        e = *forget_cache.entry((e, i)).or_insert_with(|| {
+                            forget_memo.clear();
+                            self.b.forget(e, i, &mut forget_memo)
+                        });
                     }
                     c = self.b.or(c, e);
                 }
+                stamp = stamp.wrapping_add(1);
+                done_at[s] = stamp;
                 if c != cond[s] {
                     cond[s] = c;
                     changed = true;
+                    stamp = stamp.wrapping_add(1);
+                    changed_at[s] = stamp;
                 }
             }
             if self.b.overflow {
@@ -1750,5 +2032,37 @@ fn check_reducible(p: &Program, order: &[usize], index: &[usize]) -> Result<(), 
             what: "irreducible control flow",
         }),
         None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod recipe_tests {
+    use super::*;
+
+    #[test]
+    fn mask_recipes_opt_in_default_off_and_records_exact_given() {
+        struct Reset(Option<bool>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                TEST_MASK_RECIPES.set(self.0);
+            }
+        }
+        assert!(!mask_recipes(), "LARP_MASK_RECIPES must default to opt-in false");
+        let _guard = Reset(TEST_MASK_RECIPES.replace(Some(true)));
+        assert!(mask_recipes());
+
+        let mut b = Bools::new();
+        let a0 = b.atom(Atom::Lane(Value(0)), 0);
+        let a1 = b.atom(Atom::Lane(Value(1)), 0);
+        let a2 = b.atom(Atom::Lane(Value(2)), 0);
+        let a3 = b.atom(Atom::Lane(Value(3)), 0);
+        // Interleaved (a0 & a2) | (a1 & a3): BDD has more decision nodes than the recipe tree.
+        let lhs = b.and(a0, a2);
+        let rhs = b.and(a1, a3);
+        let combined = b.or(lhs, rhs);
+        assert_eq!(b.recipe(combined), Some(Recipe::Or(lhs, rhs)));
+        let (nodes, vars) = b.shape(combined);
+        assert!(nodes >= 4 && vars.len() == 4);
+        assert_eq!(b.given(combined, a0), b.given_nodes(combined, a0));
     }
 }

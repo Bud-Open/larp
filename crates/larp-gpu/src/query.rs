@@ -194,11 +194,26 @@ pub(crate) struct OnList {
     /// A title query is open on the list: its draws are told
     /// ([`drawn`]).
     open: std::sync::atomic::AtomicBool,
+    /// True once any occlusion query segment/open query was recorded on the
+    /// list since its last reset (even after `EndQuery` / `close` cleared `open`).
+    touched: std::sync::atomic::AtomicBool,
 }
 
 impl OnList {
     pub(crate) fn open(&self) -> bool {
         self.open.load(Ordering::Relaxed)
+    }
+    /// Whether no occlusion queries or resolved answers were recorded since reset.
+    pub(crate) fn is_empty(&self) -> bool {
+        if self.open.load(Ordering::Relaxed) || self.touched.load(Ordering::Relaxed) {
+            return false;
+        }
+        let q = self.state();
+        q.used == 0 && q.open.is_empty() && q.segment.is_none() && q.held.is_empty()
+    }
+    #[cfg(test)]
+    pub(crate) fn mark_touched_for_test(&self) {
+        self.touched.store(true, Ordering::Relaxed);
     }
     /// The list's steps name `answers` (a resolve's): held until its reset.
     pub(crate) fn hold(&self, answers: Arc<Answers>) {
@@ -415,6 +430,7 @@ pub(crate) fn begin(list: &crate::host::HostList, heap: This, kind: u32, index: 
     }
     let Some(heap) = occlusion(heap, index) else { return };
     let mut q = list.queries().state();
+    list.queries().touched.store(true, Ordering::Relaxed);
     q.hold(&heap.answers);
     q.end_segment(list);
     // Begun again while open: what it counted so far is not its answer.
@@ -456,6 +472,7 @@ pub(crate) fn end(list: &crate::host::HostList, heap: This, kind: u32, index: u3
     }
     let Some(heap) = occlusion(heap, index) else { return };
     let mut q = list.queries().state();
+    list.queries().touched.store(true, Ordering::Relaxed);
     q.hold(&heap.answers);
     match q.open.iter().position(|o| Arc::ptr_eq(&o.answers, &heap.answers) && o.index == index) {
         None => {
@@ -484,6 +501,9 @@ pub(crate) fn end(list: &crate::host::HostList, heap: This, kind: u32, index: u3
 /// queries open there: they note it. `what` describes the host pipeline
 /// and targets it drew with (diagnostics).
 pub(crate) fn drawn(list: &crate::host::HostList, ran: bool, what: impl FnOnce() -> String) {
+    if !list.queries().open() {
+        return;
+    }
     let mut q = list.queries().state();
     if q.open.is_empty() {
         return;
@@ -543,6 +563,7 @@ pub(crate) fn take_over(list: &crate::host::HostList, open: Vec<Open>) {
     }
     q.open = open;
     q.begin_segment(list);
+    list.queries().touched.store(true, Ordering::Relaxed);
     list.queries().open.store(true, Ordering::Relaxed);
 }
 
@@ -582,6 +603,7 @@ pub(crate) fn reset(list: &crate::host::HostList) {
     q.segment = None;
     q.open.clear();
     q.held.clear();
+    list.queries().touched.store(false, Ordering::Relaxed);
     list.queries().open.store(false, Ordering::Relaxed);
 }
 
@@ -710,4 +732,19 @@ pub(crate) fn report(frames: f64) {
         per(C_DRAWS_DROPPED),
         if shown.is_empty() { "none".to_owned() } else { shown.join(", ") },
     );
+}
+
+#[cfg(test)]
+mod on_list_tests {
+    use super::OnList;
+
+    #[test]
+    fn touched_flag_marks_on_list_non_empty_even_when_not_open() {
+        let on_list = OnList::default();
+        assert!(on_list.is_empty());
+        assert!(!on_list.open());
+        on_list.mark_touched_for_test();
+        assert!(!on_list.open());
+        assert!(!on_list.is_empty());
+    }
 }

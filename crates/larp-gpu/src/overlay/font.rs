@@ -174,10 +174,10 @@ pub(crate) fn glyph(c: char) -> [[bool; 2 * WIDTH]; 2 * HEIGHT] {
     out
 }
 
-/// Rasterises a non-ASCII Unicode character into a `width_px` x `height_px`
+/// Rasterises a Unicode character into a `width_px` x `height_px`
 /// greyscale coverage mask (0..=255) using Windows GDI, cached per character
 /// and size. Returns `None` on non-Windows targets or if GDI setup fails.
-pub(super) fn rasterize_unicode(
+pub(crate) fn rasterize_unicode(
     c: char,
     width_px: u32,
     height_px: u32,

@@ -56,6 +56,22 @@ const RAW: [&str; 5] = [
     "an address from a phi",
 ];
 
+/// Whether waterfall loops over an M0 register index are proven and run once
+/// per lane (`LARP_MOVREL_WATERFALL`, off unless `1`).
+pub fn movrel_waterfalls() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_MOVREL_WATERFALL.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_MOVREL_WATERFALL").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_MOVREL_WATERFALL: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Source {
     /// Dwords `first..` of what the scalar load at `load` reads (see
@@ -362,6 +378,44 @@ pub fn track(
             out.waterfall.compares.extend(proof.compares);
             out.waterfall.reads.extend(proof.reads);
             out.waterfall.loads.extend(loads);
+        }
+    }
+    // Waterfall loops over an M0 register index (`darner.git 969bdf54`,
+    // `LARP_MOVREL_WATERFALL`, off unless `1`): a loop that reads or writes a
+    // register through v_movrels/v_movreld with a first-lane M0 is proven like
+    // a descriptor waterfall so one pass serves every lane instead of one per
+    // distinct index. Unproven or disabled, the loop is lowered as it stands.
+    if movrel_waterfalls() {
+        let mut movrel_at = std::collections::BTreeMap::<usize, (Vec<usize>, Vec<Value>)>::new();
+        for (b, block) in p.blocks.iter().enumerate() {
+            for (i, inst) in block.insts.iter().enumerate() {
+                if !inst.name().starts_with("v_movrel") {
+                    continue;
+                }
+                let Some(m0) = inst.read(Reg::S(crate::ir::M0)) else {
+                    continue;
+                };
+                let Term::Value(x) = t.origin(m0) else {
+                    continue;
+                };
+                if t.first_lane_source(x).is_none() || t.defs[x.0 as usize].is_none_or(|at| at.0 != b) {
+                    continue;
+                }
+                let (accesses, reads) = movrel_at.entry(b).or_default();
+                accesses.push(i);
+                if !reads.contains(&x) {
+                    reads.push(x);
+                }
+            }
+        }
+        for (block, (accesses, mut reads)) in movrel_at {
+            reads.sort_unstable();
+            if let Ok(proof) = t.waterfall(block, &accesses, &reads)
+                && t.movrel_loop_body_safe(block, &accesses, &proof)
+            {
+                out.waterfall.compares.extend(proof.compares);
+                out.waterfall.reads.extend(proof.reads);
+            }
         }
     }
     out.lane_copied = t.lane_copied.take();
@@ -2098,6 +2152,83 @@ impl<'a> Tracer<'a> {
         Ok(out)
     }
 
+    /// Strict fail-closed verification of every instruction inside a MOVREL
+    /// waterfall block `b`: only the proven `v_readfirstlane_b32` reads, proven
+    /// `v_cmp_eq_*` compares, narrowed `v_movrel*` accesses, loop exit branch,
+    /// benign waits/nops, and pure scalar `EXEC`/`VCC`/`SCC`/`M0`/local-temp
+    /// setup (`Fields::Sop`) are permitted. Any unproven VALU work (e.g. a
+    /// lane-local increment before EXEC narrowing), memory/LDS/export side
+    /// effect, or loop-carried/escaping SGPR write rejects the proof.
+    fn movrel_loop_body_safe(&self, b: usize, accesses: &[usize], proof: &Waterfall) -> bool {
+        let mut loop_or_escaped = std::collections::HashSet::new();
+        for (ob, oblock) in self.p.blocks.iter().enumerate() {
+            for phi in &oblock.phis {
+                loop_or_escaped.extend(phi.args.iter().copied());
+            }
+            if ob != b {
+                for inst in &oblock.insts {
+                    loop_or_escaped.extend(inst.reads.iter().map(|&(_, v)| v));
+                }
+            }
+        }
+        let block = &self.p.blocks[b];
+        for (i, inst) in block.insts.iter().enumerate() {
+            if accesses.contains(&i) {
+                continue;
+            }
+            if proof.compares.contains(&(b, i))
+                && inst.writes.iter().all(|&(reg, w)| {
+                    matches!(reg, Reg::S(c) if c == EXEC || c == EXEC + 1)
+                        || !loop_or_escaped.contains(&w)
+                })
+            {
+                continue;
+            }
+            if inst.writes.len() == 1
+                && inst
+                    .writes
+                    .first()
+                    .is_some_and(|&(_, w)| proof.reads.contains(&w) && !loop_or_escaped.contains(&w))
+            {
+                continue;
+            }
+            if i + 1 == block.insts.len() && inst.name() == "s_cbranch_execnz" {
+                continue;
+            }
+            match inst.fields {
+                Fields::Sopp { .. }
+                    if inst.name() == "s_nop" || inst.name().starts_with("s_waitcnt") =>
+                {
+                    continue;
+                }
+                Fields::Sop { .. } => {
+                    let name = inst.name();
+                    if matches!(
+                        name,
+                        "s_setreg_b32"
+                            | "s_setreg_imm32_b32"
+                            | "s_getreg_b32"
+                            | "s_setpc_b64"
+                            | "s_swappc_b64"
+                            | "s_rfe_b64"
+                    ) || name.starts_with("s_call")
+                    {
+                        return false;
+                    }
+                    let writes_ok = inst.writes.iter().all(|&(reg, val)| {
+                        matches!(reg, Reg::S(c) if c == EXEC || c == EXEC + 1)
+                            || !loop_or_escaped.contains(&val)
+                    });
+                    if !writes_ok {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+
     /// Consecutive dwords of one scalar load.
     fn loaded(&self, words: &[Term]) -> Option<Source> {
         let Term::Value(v0) = words[0] else {
@@ -2385,6 +2516,163 @@ fn copy_source(inst: &Inst, k: usize) -> Option<Moved> {
             }))
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod waterfall_tests {
+    use super::*;
+    use crate::native::{ComputeIo, HwStage, NativeProgram, StageIo};
+    use crate::{ir, structure};
+
+    #[test]
+    fn movrel_waterfall_defaults_off_and_proves_when_enabled() {
+        struct Reset(Option<bool>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                TEST_MOVREL_WATERFALL.set(self.0);
+            }
+        }
+        assert!(
+            !movrel_waterfalls(),
+            "LARP_MOVREL_WATERFALL must default to opt-in false"
+        );
+
+        let vop3 = |op: u16, vdst: u8, src0: u16, src1: u16| -> [u32; 2] {
+            [
+                0x35 << 26 | (op as u32 & 0x3FF) << 16 | vdst as u32,
+                (src0 as u32 & 0x1FF) | (src1 as u32 & 0x1FF) << 9,
+            ]
+        };
+        // Wave32 waterfall reading v1[v0] via v_movrels_b32 in a single-block loop:
+        //  0: s_mov_b32 s4, exec_lo
+        //  1: v_readfirstlane_b32 s5, v0    <-- loop head (index 1, 10 dwords back from branch)
+        //  2-3: v_cmp_eq_u32 s6, s5, v0
+        //  4: s_and_saveexec_b32 s7, s6
+        //  5: s_mov_b32 m0, s5
+        //  6: v_movrels_b32 v3, v1
+        //  7: s_xor_b32 exec_lo, s7, exec_lo
+        //  8: s_cbranch_execnz -8 (back to word 1: PC after branch is word 9, 9 + (-8) = 1)
+        //  9: s_mov_b32 exec_lo, s4
+        // 10: s_endpgm
+        let cmp = vop3(0x0C2, 6, 5, 256);
+        let words: [u32; 11] = [
+            0xBE80_0000 | (4 << 16) | (0x03 << 8) | 126,
+            0x7E00_0000 | (5 << 17) | (0x02 << 9) | 256,
+            cmp[0],
+            cmp[1],
+            0xBE80_0000 | (7 << 16) | (0x3C << 8) | 6,
+            0xBE80_0000 | (124 << 16) | (0x03 << 8) | 5,
+            0x7E00_0000 | (3 << 17) | (0x43 << 9) | 257,
+            0x8000_0000 | (0x12 << 23) | (126 << 16) | (126 << 8) | 7,
+            0xBF80_0000 | (0x09 << 16) | ((-8i16) as u16) as u32,
+            0xBE80_0000 | (126 << 16) | (0x03 << 8) | 4,
+            0xBF81_0000,
+        ];
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 4,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 1 << 15,
+                threads: [32, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+
+        let off = track(&p, &native.layout, native.stage, Some(&st)).expect("track off");
+        assert!(
+            off.waterfall.compares.is_empty() && off.waterfall.reads.is_empty(),
+            "LARP_MOVREL_WATERFALL=0 must leave movrel loop unproven"
+        );
+
+        let _guard = Reset(TEST_MOVREL_WATERFALL.replace(Some(true)));
+        let on = track(&p, &native.layout, native.stage, Some(&st)).expect("track on");
+        assert!(
+            !on.waterfall.compares.is_empty() && !on.waterfall.reads.is_empty(),
+            "LARP_MOVREL_WATERFALL=1 must prove movrel waterfall"
+        );
+
+        // Counterexample: a lane-local VGPR increment (`v_add_nc_u32 v2, 1, v2`)
+        // before EXEC is narrowed executes once per waiting iteration in hardware;
+        // flattening the waterfall would reduce its executions, so it MUST be rejected.
+        let mut dirty_words = vec![
+            0xBE80_0000 | (4 << 16) | (0x03 << 8) | 126, // s_mov_b32 s4, exec_lo
+            0x7E00_0000 | (5 << 17) | (0x02 << 9) | 256, // v_readfirstlane_b32 s5, v0
+            (0x25u32 << 25) | (2u32 << 17) | (2u32 << 9) | 129, // v_add_nc_u32 v2, 1, v2 (before EXEC narrowing!)
+            cmp[0],
+            cmp[1],
+            0xBE80_0000 | (7 << 16) | (0x3C << 8) | 6,
+            0xBE80_0000 | (124 << 16) | (0x03 << 8) | 5,
+            0x7E00_0000 | (3 << 17) | (0x43 << 9) | 257,
+            0x8000_0000 | (0x12 << 23) | (126 << 16) | (126 << 8) | 7,
+            0xBF80_0000 | (0x09 << 16) | ((-9i16) as u16) as u32, // back to v_readfirstlane_b32
+            0xBE80_0000 | (126 << 16) | (0x03 << 8) | 4,
+            0xBF81_0000,
+        ];
+        // Read v2 after the loop (`v_mov_b32 v3, v2`) so v_add_nc_u32 stays live if needed.
+        dirty_words.splice(dirty_words.len() - 1..dirty_words.len() - 1, [0x7E00_0000 | (3 << 17) | (0x01 << 9) | 258]);
+        let dirty_native = NativeProgram {
+            code: dirty_words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            ..native
+        };
+        let dp = ir::build(&dirty_native.code, dirty_native.wave64, dirty_native.vgprs).expect("dirty ir::build");
+        let dst = structure::structure(&dp).expect("dirty structure");
+        let rejected = track(&dp, &dirty_native.layout, dirty_native.stage, Some(&dst)).expect("dirty track");
+        assert!(
+            rejected.waterfall.compares.is_empty() && rejected.waterfall.reads.is_empty(),
+            "movrel waterfall with pre-narrowing lane-local VGPR increment MUST be rejected"
+        );
+
+        // Counterexample 2: reading the `v_readfirstlane_b32` target SGPR (`s5`)
+        // after the loop (`v_mov_b32 v3, s5`) observes the final-iteration index
+        // in hardware, whereas flattening turns `s5` per-lane; MUST be rejected.
+        let mut escaped_words = words.to_vec();
+        escaped_words.splice(
+            escaped_words.len() - 1..escaped_words.len() - 1,
+            [0x7E00_0000 | (3 << 17) | (0x01 << 9) | 5],
+        );
+        let escaped_native = NativeProgram {
+            code: escaped_words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            ..dirty_native
+        };
+        let ep = ir::build(&escaped_native.code, escaped_native.wave64, escaped_native.vgprs)
+            .expect("escaped ir::build");
+        let est = structure::structure(&ep).expect("escaped structure");
+        let escaped_rejected =
+            track(&ep, &escaped_native.layout, escaped_native.stage, Some(&est))
+                .expect("escaped track");
+        assert!(
+            escaped_rejected.waterfall.compares.is_empty()
+                && escaped_rejected.waterfall.reads.is_empty(),
+            "movrel waterfall whose readfirstlane target SGPR escapes the loop MUST be rejected"
+        );
+
+        // Counterexample 3: reading `M0` after the loop (`v_mov_b32 v3, m0`)
+        // observes the final-iteration index in hardware, whereas flattening
+        // makes `M0` per-lane; non-EXEC special regs MUST NOT bypass escape checks.
+        let mut m0_escaped_words = words.to_vec();
+        m0_escaped_words.splice(
+            m0_escaped_words.len() - 1..m0_escaped_words.len() - 1,
+            [0x7E00_0000 | (3 << 17) | (0x01 << 9) | 124],
+        );
+        let m0_native = NativeProgram {
+            code: m0_escaped_words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            ..escaped_native
+        };
+        let mp = ir::build(&m0_native.code, m0_native.wave64, m0_native.vgprs)
+            .expect("m0 ir::build");
+        let mst = structure::structure(&mp).expect("m0 structure");
+        let m0_rejected =
+            track(&mp, &m0_native.layout, m0_native.stage, Some(&mst)).expect("m0 track");
+        assert!(
+            m0_rejected.waterfall.compares.is_empty() && m0_rejected.waterfall.reads.is_empty(),
+            "movrel waterfall whose M0 write escapes the loop MUST be rejected"
+        );
     }
 }
 

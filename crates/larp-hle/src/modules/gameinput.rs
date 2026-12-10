@@ -233,6 +233,13 @@ fn fallback(keys: &[KeyState]) -> PadState {
     }
 }
 
+/// Whether a pressed host pad suppresses keyboard/mouse fallback into pad slots.
+/// Explicit `LARP_CONTROLS=mnk` keeps KB+M active alongside any connected pad
+/// (including keyboards that expose a HID gamepad interface).
+fn suppress_keyboard_pad(host_pad_used: bool, mode: mouse::ControlsMode) -> bool {
+    host_pad_used && mode != mouse::ControlsMode::Mnk
+}
+
 /// A pad with the keyboard's stand-in state on top: its buttons added, and
 /// a trigger or stick the keys drive taking the keys' value while held.
 fn with_keys(pad: PadState, keys: &PadState) -> PadState {
@@ -248,14 +255,26 @@ fn with_keys(pad: PadState, keys: &PadState) -> PadState {
     }
 }
 
-/// The performance panel's key, F9 (`larp_gpu::overlay::perf`): each
-/// press shows or hides the panel. The title is not given the key.
+/// The performance panel's key, F9 (`larp_gpu::overlay::perf`): plain F9
+/// shows or hides the panel; Shift+F9 cycles the panel's display scale live
+/// (`0.75x / 1.5x / 2.0x / 2.5x`) without toggling visibility. The title is
+/// not given F9 (Shift stays untouched for gameplay).
 fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     const F9: u8 = 0x78;
+    const VK_SHIFT: u8 = 0x10;
+    const VK_LSHIFT: u8 = 0xA0;
+    const VK_RSHIFT: u8 = 0xA1;
     static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let held = keys.iter().any(|k| k.virtual_key == F9);
     if HELD.swap(held, Ordering::Relaxed) != held && held {
-        larp_gpu::overlay::perf::toggle();
+        let shift = keys
+            .iter()
+            .any(|k| matches!(k.virtual_key, VK_SHIFT | VK_LSHIFT | VK_RSHIFT));
+        if shift {
+            larp_gpu::overlay::perf::cycle_scale();
+        } else {
+            larp_gpu::overlay::perf::toggle();
+        }
     }
     keys.retain(|k| k.virtual_key != F9);
     keys
@@ -285,6 +304,106 @@ fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     }
     keys.retain(|k| !KEYS.iter().zip(taken).any(|(&key, taken)| taken && k.virtual_key == key));
     keys
+}
+
+/// The F6 Chinese trainer's share of a keyboard/pad poll (`larp_gpu::trainer`):
+/// handles rising-edge key events for `F6` (toggle), navigation, and scanner digits,
+/// keeps `F6` mutually exclusive with the `F10` settings menu (with zero nested locks),
+/// and suppresses game input while the trainer panel is open.
+fn trainer_input(
+    pads: [Option<PadState>; PADS],
+    mut keys: Vec<KeyState>,
+) -> ([Option<PadState>; PADS], Vec<KeyState>) {
+    use std::sync::Mutex;
+    const VK_F6: u8 = 0x75;
+    const VK_F10: u8 = 0x79;
+    const NAV_KEYS: [u8; 6] = [
+        0x26, // VK_UP
+        0x28, // VK_DOWN
+        0x25, // VK_LEFT
+        0x27, // VK_RIGHT
+        0x0D, // VK_RETURN
+        0x1B, // VK_ESCAPE
+    ];
+    struct State {
+        held: [bool; 256],
+        swallow_until_release: bool,
+    }
+    static STATE: Mutex<State> = Mutex::new(State {
+        held: [false; 256],
+        swallow_until_release: false,
+    });
+
+    let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut now_held = [false; 256];
+    for k in &keys {
+        now_held[usize::from(k.virtual_key)] = true;
+    }
+
+    let mut pressed = Vec::new();
+    let check_vk = |vk: u8, held_prev: &[bool; 256], out: &mut Vec<u8>| {
+        let idx = usize::from(vk);
+        if now_held[idx] && !held_prev[idx] {
+            out.push(vk);
+        }
+    };
+    check_vk(VK_F6, &st.held, &mut pressed);
+    let f10_pressed = now_held[usize::from(VK_F10)] && !st.held[usize::from(VK_F10)];
+    if larp_gpu::trainer::is_open() {
+        for &vk in &NAV_KEYS {
+            check_vk(vk, &st.held, &mut pressed);
+        }
+        for &vk16 in &larp_gpu::trainer::EXTRA_WATCHED_KEYS {
+            if let Ok(vk) = u8::try_from(vk16)
+                && vk != VK_F6
+            {
+                check_vk(vk, &st.held, &mut pressed);
+            }
+        }
+    }
+    let f6_was_open = larp_gpu::trainer::is_open();
+    st.held = now_held;
+    let swallow = st.swallow_until_release;
+    drop(st);
+
+    // If F10 is pressed while F6 is open, close F6 cleanly and let F10 flow to `menu_input`.
+    if f6_was_open && f10_pressed {
+        larp_gpu::trainer::close_for_menu();
+        keys.retain(|k| k.virtual_key != VK_F6);
+        return (pads, keys);
+    }
+
+    for vk in pressed {
+        larp_gpu::trainer::handle_key_event(u16::from(vk));
+    }
+
+    let f6_is_open = larp_gpu::trainer::is_open();
+    if f6_is_open && !f6_was_open {
+        // Both trainer lock and settings lock are released before cross-calling -> zero deadlock.
+        crate::settings::close_for_trainer();
+    }
+    if f6_was_open && !f6_is_open {
+        let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        st.swallow_until_release = true;
+    }
+
+    if f6_is_open {
+        return (pads.map(|p| p.map(|_| PadState::default())), Vec::new());
+    }
+
+    // Never pass F6 to the game.
+    keys.retain(|k| k.virtual_key != VK_F6);
+
+    if swallow {
+        let anything = !keys.is_empty() || pads.iter().flatten().any(PadState::pressed);
+        if anything {
+            return (pads.map(|p| p.map(|_| PadState::default())), Vec::new());
+        }
+        let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        st.swallow_until_release = false;
+    }
+
+    (pads, keys)
 }
 
 /// The settings menu's share of a poll (`crate::settings`): the actions
@@ -339,7 +458,11 @@ fn menu_input(pads: [Option<PadState>; PADS], keys: Vec<KeyState>) -> ([Option<P
         }
     }
     let anything = !keys.is_empty() || pads.iter().flatten().any(PadState::pressed);
+    let was_open = menu::is_open();
     if menu::input(held, anything) {
+        if !was_open && menu::is_open() {
+            larp_gpu::trainer::close_for_menu();
+        }
         (pads.map(|p| p.map(|_| PadState::default())), Vec::new())
     } else {
         (pads, keys)
@@ -677,7 +800,8 @@ impl Hub {
         };
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
-        let (pads, keys) = held_at_menu(menu_input(pads, perf_key(keys)));
+        let (pads, keys) = trainer_input(pads, perf_key(keys));
+        let (pads, keys) = held_at_menu(menu_input(pads, keys));
         let events = self.state().poll(&self.devices, pads, keys);
         stats::polled();
         self.deliver(events);
@@ -730,7 +854,11 @@ impl State {
         let any_pad = pads.iter().any(Option::is_some);
         // Until a host pad has pressed something: with a pad in the user's
         // hands the keyboard is a keyboard.
-        let typed = if HOST_PAD_USED.load(Ordering::Relaxed) { PadState::default() } else { fallback(&keys) };
+        let typed = if suppress_keyboard_pad(HOST_PAD_USED.load(Ordering::Relaxed), mouse::controls_mode()) {
+            PadState::default()
+        } else {
+            fallback(&keys)
+        };
         for (slot, pad) in pads.into_iter().enumerate() {
             // The keyboard also presses every connected pad: hosts list
             // pads that press nothing (a keyboard's analog-joystick
@@ -1659,5 +1787,21 @@ mod menu_share {
             return 0;
         }
         MENU_BUTTONS
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mouse::ControlsMode;
+    use super::suppress_keyboard_pad;
+
+    #[test]
+    fn mnk_mode_keeps_keyboard_active_when_pad_is_used() {
+        assert!(!suppress_keyboard_pad(false, ControlsMode::Auto));
+        assert!(!suppress_keyboard_pad(false, ControlsMode::Mnk));
+        assert!(!suppress_keyboard_pad(false, ControlsMode::Pad));
+        assert!(suppress_keyboard_pad(true, ControlsMode::Auto));
+        assert!(suppress_keyboard_pad(true, ControlsMode::Pad));
+        assert!(!suppress_keyboard_pad(true, ControlsMode::Mnk));
     }
 }

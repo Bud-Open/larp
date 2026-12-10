@@ -121,7 +121,7 @@ The layer's own registers in `space1`, bound only when the translation declares 
 
 | Register | What |
 |---|---|
-| `t255` | per view-heap slot, the bytes per element of the buffer view there (`SLOT_STRIDES`) |
+| `t255` | per view-heap slot, the bytes per element of the buffer view there (`SLOT_STRIDES`); bits 30 and 31 mark a typed view of an integer format (`VIEW_SIGNED`, `VIEW_INTEGER`), so a stride is the dword `& 1073741823u` (`VIEW_STRIDE_BITS`) |
 | `t253` | per view-heap slot, the bytes (0, 4, 8, 12) the raw buffer view there begins before the console's view (`SLOT_SHIFTS`) |
 | `t254`, `u253` | title memory by address: the directory of 64 KiB pages and the fault notes (`SLOT_MEMORY`, `SLOT_FAULTS`; `emit/shader.rs`) |
 | `t252` | the lists of host view slots view tables are read through (`SLOT_TABLES`; "Descriptors") |
@@ -185,7 +185,11 @@ RayQuery<RAY_FLAG_NONE> q; q.TraceRayInline(scene, flags, mask, ray); ...
   (`RaytracingAccelerationStructure s = ResourceDescriptorHeap[i]`). A title slot holding a structure view shows
   the host top level at that view's address there, or the empty top level while there is none
   (`crates/larp-gpu/src/rt.rs`). Each bind of such a program keeps what those slots show for its list.
-  Index only slots the title wrote with a structure view: any other slot holds another kind of view.
+  Index only slots the title wrote with a structure view: any other slot holds another kind of view. An index
+  read from memory can name any slot, so test it first with `shows_structure` (`trace_shadow_rays.hlsli`): the
+  slot's dword in `t253` (`view_shifts`) is `SHIFT_STRUCTURE` (0x80) only while the slot shows a host structure.
+  A slot holding another view, traced, sent AMD RDNA 2's walk to an address of no allocation (page fault or GPU
+  hang at the world's first frames).
 - A candidate loop (the loop over a query's `Proceed()` that runs the title's code for a non-opaque candidate)
   stops where the console's walk at that site stops: it counts its passes and tests the count against the cap
   the walk tests, with the walk's comparison (a dword the program loads from its constants, or a literal in

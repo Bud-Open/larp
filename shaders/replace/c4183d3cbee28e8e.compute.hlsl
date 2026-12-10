@@ -103,6 +103,8 @@
 //
 // Names are from what the console code does with each value; what the title calls them is not known.
 
+#include "view_heap_layout.hlsli"
+
 cbuffer UserData : register(b0, space0) { uint4 ud[3]; };
 
 // The lists of host view slots view tables are read through (README "Descriptors").
@@ -114,9 +116,7 @@ ByteAddressBuffer view_shifts : register(t253, space1);
 // The console's immediate sampler (s[0:3] = 0x92, 0x00c00000, 0x14500000, 0 at every sample).
 SamplerState decal_sampler : register(s0, space0);
 
-static const uint NULL_SLOT = 999999u;        // the heap's null slot
-static const uint TITLE_SLOTS_END = 606782u;  // the null slot that ends the title's slots
-static const uint HEAP_VIEW_SLOT = 606783u;   // the raw view of the title's graphics heap
+static const uint TITLE_SLOTS_END = TITLE_LIMIT;  // the null slot that ends the title's slots
 static const uint MAX_BYTE = 2147483584u;     // the translation's bound on a raw byte offset
 static const uint MAX_ELEMENT = 134217727u;   // the translation's bound on a typed element index
 
@@ -729,7 +729,8 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
         precise float ndc_x = mad(fx + fx, s32, -1.0f);      // v16 at 0x160
         if (vis.y != 0u) {
             // 0x174-0x37c.
-            uint obj = (vis.y & 0xffffu) - 1u;
+            bool has_obj = (vis.y & 0xffffu) != 0u;
+            uint obj = has_obj ? ((vis.y & 0xffffu) - 1u) : 0u;
             uint inst = vis.y >> 16u;
             uint instances = table_slot(table0, 1376u), objects = table_slot(table0, 3456u);
             uint key_views = table_slot(table0, 960u);
@@ -743,7 +744,7 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
             nv = octahedral(mad(asfloat(0x3c008081u), float(vis.z >> 24u), -1.0f),
                             mad(asfloat(0x3c008081u), float(vis.w >> 24u), -1.0f));
             uint inst28 = srv(instances).Load(at(instances, inst * 48u + 28u));
-            uint fields = uav(objects).Load(at(objects, obj * 12u + 8u));
+            uint fields = has_obj ? uav(objects).Load(at(objects, obj * 12u + 8u)) : 0u;
             uint key = srv(instances).Load(at(instances, inst * 48u + 32u)) & 0xffffu;
             precise float depth = tex(table_slot(table0, 2368u)).Load(int3(uint(gx), uint(gy), 0)).x;
             uint mask_set = (fields & c1.x) >> (firstbitlow(c1.x) & 31u);
@@ -755,16 +756,16 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
             precise float b2 = saturate(mul_legacy(-bz, k24) + 1.0f) - b1;         // v13
             uint part = (fields & c1.y) >> (firstbitlow(c1.y) & 31u);              // v11
             precise float vx = mad(s20, ndc_x, mad(ndc_y, s21, s22));             // v21
-            precise float vy = mad(s13, ndc_x, mad(s14, ndc_y, s15));             // v22
-            precise float vz = mad(s10, ndc_x, mad(s11, ndc_y, s12));             // v23
+            precise float vy = mad(s13, ndc_x, mad(ndc_y, s14, s15));             // v22
+            precise float vz = mad(s10, ndc_x, mad(ndc_y, s11, s12));             // v23
             precise float vs = mul_legacy(s8, 1.0f / ((s9 + 1.0f) - depth));      // v24
             view_vec = float3(mul_legacy(vs, vx), mul_legacy(vs, vy), mul_legacy(vs, vz));
             has_view = true;
 
             if (!(key == 0u || view == 0xffffffffu || 63u < mask_set)) {
                 // 0x384-0x1530: the triangle's position and normal at the pixel.
-                uint w0 = uav(objects).Load(at(objects, obj * 12u));
-                uint w1 = uav(objects).Load(at(objects, obj * 12u + 4u));
+                uint w0 = has_obj ? uav(objects).Load(at(objects, obj * 12u)) : 0u;
+                uint w1 = has_obj ? uav(objects).Load(at(objects, obj * 12u + 4u)) : 0u;
                 uint3 idx = triangle_indices(w0, vis.x & 0x7ffffu);
                 Vertices v;
                 v.slot = heap_slot(w1 << 5u);
@@ -1005,26 +1006,26 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
     precise float u9 = mul_legacy(rv, s4p);
     precise float u22 = mad(-cb_, acc.a20, w22);
     ol = mad(ox2, ox2, ol);
-    u12 = sqrt(u12);
+    u12 = sqrt(max(u12, 0.0f));
     u9 = min(asfloat(0x3e3851ecu), u9);
     ol = mad(oz_, oz_, ol);
-    u2 = sqrt(u2);
+    u2 = sqrt(max(u2, 0.0f));
     precise float f8 = blend_ok ? pv8 : 0.0f;
-    precise float u13 = sqrt(u22);
+    precise float u13 = sqrt(max(u22, 0.0f));
     precise float u21 = 1.0f - u12;
-    precise float u14 = sqrt(u9);
+    precise float u14 = sqrt(max(u9, 0.0f));
     u2 = 1.0f - u2;
     precise float orr = rsqrt(ol);
     precise float u9b = 1.0f - u13;
-    precise float o12 = sqrt(u2);
+    precise float o12 = sqrt(max(u2, 0.0f));
     precise float u2b = u14 + acc.a11;
     precise float h14 = mul_legacy(0.5f, oz_);
     precise float h18 = mul_legacy(0.5f, orr);
-    precise float o9 = sqrt(u9b);
+    precise float o9 = sqrt(max(u9b, 0.0f));
     precise float o11 = saturate(1.0f - u2b);
     precise float enc_z = mad(h14, orr, 0.5f);   // v2
     precise float enc_y = mad(h18, oy2, 0.5f);   // v3
-    precise float o13 = sqrt(u21);
+    precise float o13 = sqrt(max(u21, 0.0f));
     precise float enc_x = mad(h18, ox2, 0.5f);   // v4
 
     // 0x3130-0x3360: the six targets, read and written in place.

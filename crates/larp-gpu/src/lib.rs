@@ -31,6 +31,7 @@ mod sparse;
 pub mod cardmem;
 mod hostmem;
 mod poolheap;
+mod ownedslab;
 pub mod heapfeed;
 /// What ends the host's render passes, counted.
 #[cfg(feature = "diagnostics")]
@@ -50,6 +51,8 @@ pub mod tableslots;
 pub mod bvh;
 pub mod dlss;
 pub mod dlssfg;
+mod present_queue;
+pub mod slfg;
 pub mod ffx;
 pub mod fsr;
 mod fsrfg;
@@ -63,11 +66,17 @@ mod constcheck;
 pub mod passrec;
 #[cfg(feature = "diagnostics")]
 mod copystat;
+/// The diagnostics build's counting allocator, for the binary to wrap its
+/// own in.
+#[cfg(feature = "diagnostics")]
+pub use copystat::Counting;
 pub mod descriptor;
 pub mod device;
 mod draw;
+mod perf_flags;
 pub mod dxgi;
 pub mod fence;
+pub use fence::opt_fence_wait;
 pub mod frame;
 mod finals;
 pub mod cardzones;
@@ -94,6 +103,8 @@ pub mod regions;
 pub mod resource;
 pub mod root;
 pub mod rootsize;
+mod rr;
+mod aniso;
 mod rt;
 mod sampler;
 pub mod shader_cache;
@@ -119,16 +130,35 @@ pub mod planes;
 mod stall;
 pub mod streamed;
 pub mod tablefill;
+pub mod trainer_bridge;
 mod vmcalls;
 mod watch;
+mod watch_reset;
 pub mod wcheap;
 pub mod wcdemand;
 #[cfg(feature = "diagnostics")]
 mod writers;
 
-pub use host::{alt_enter, on_every_report, on_failure, on_frame_thread, on_report};
+pub use host::{alt_enter, on_every_report, on_failure, on_frame_thread, on_report, on_wine, trainer};
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;
+
+static TITLE_IMAGE_BASE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static TITLE_IMAGE_SIZE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Records the mapped title PE image base and virtual size once loaded so the F6
+/// trainer (`host/trainer.rs`) can perform read-only AOB verification and live reads.
+pub fn set_title_image(base: usize, size: usize) {
+    TITLE_IMAGE_BASE.store(base, std::sync::atomic::Ordering::Release);
+    TITLE_IMAGE_SIZE.store(size, std::sync::atomic::Ordering::Release);
+}
+
+/// Returns the mapped title PE image `Some((base, size))`, or `None` before load.
+pub fn title_image() -> Option<(usize, usize)> {
+    let base = TITLE_IMAGE_BASE.load(std::sync::atomic::Ordering::Acquire);
+    let size = TITLE_IMAGE_SIZE.load(std::sync::atomic::Ordering::Acquire);
+    (base != 0 && size != 0).then_some((base, size))
+}
 /// For the runtime's changes of mapping (`larp-hle` xmem): `f`, a call
 /// that maps (`unmap` false) or takes away (true) a view of title memory,
 /// timed with our own memory-map calls in diagnostics builds.

@@ -650,6 +650,20 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         .collect();
     // (nor are the translation's meetings its)
     host.lds_meetings = [0; 2];
+    // Unless the replacement explicitly binds our constant-table root SRV slot,
+    // drop it so replaced shaders neither waste a root slot nor upload an unused
+    // constant table.
+    let uses_code_table = file.bindings.iter().any(|b| {
+        b.kind == 4
+            && b.space == ROOT_CBV_SPACE
+            && (b.lower..=b.upper)
+                .any(|r| u8::try_from(r).is_ok_and(larp_shader::emit::is_code_table_slot))
+    });
+    if !uses_code_table {
+        host.root_srvs
+            .retain(|&s| !larp_shader::emit::is_code_table_slot(s));
+        host.code_table.clear();
+    }
     REPLACED.fetch_add(1, Relaxed);
     if file.heap {
         let mut heap = HEAP.lock().unwrap_or_else(|e| e.into_inner());
@@ -730,6 +744,7 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
         root_srvs: Vec::new(),
         root_uavs: Vec::new(),
         root_indexed_views: Vec::new(),
+        code_table: Vec::new(),
         half_views: Vec::new(),
         half_accesses: 0,
         lds_meetings: [0; 2],

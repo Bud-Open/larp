@@ -254,14 +254,29 @@ pub(crate) fn behind(
         to.extend(there);
         from.extend(back);
     }
+    let mut barriers_ok = true;
     let list = last.record_behind(|list| {
         // The textures are live (the runs and the work hold them).
-        crate::barriers::record_textures(list, &to);
+        use windows::core::Interface;
+        if list.cast::<windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList7>().is_err()
+            && (!crate::barriers::can_record_legacy_textures(&to)
+                || !crate::barriers::can_record_legacy_textures(&from))
+        {
+            barriers_ok = false;
+            tracing::error!("copyback: host command list lacks ID3D12GraphicsCommandList7 for non-COMMON texture barriers; skipping batch");
+            return;
+        }
+        if !crate::barriers::record_textures(list, &to) {
+            barriers_ok = false;
+            return;
+        }
         buffers::record(list, &kept);
-        crate::barriers::record_textures(list, &from);
+        if !crate::barriers::record_textures(list, &from) {
+            barriers_ok = false;
+        }
         readbacks::record(list, &buffer_copies);
     });
-    let Some(list) = list else {
+    let Some(list) = list.filter(|_| barriers_ok) else {
         buffers::not_recorded(&kept);
         readbacks::not_recorded(&buffer_copies);
         return None;

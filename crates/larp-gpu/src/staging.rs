@@ -51,11 +51,22 @@ struct Arena {
     data: *mut u8,
     /// Bytes cut since it was last (re)started.
     used: u64,
-    /// Pieces cut and not yet taken by a submission.
+    /// Pieces cut and not yet taken by a submission or early copy-queue flush.
     waiting: u32,
     /// The highest submission that took a piece of it: it is used again
     /// once that one has finished and nothing waits in it.
     sent_in: u64,
+    /// The highest `copy_fence` value signalled behind an early copy-queue
+    /// flush that read a piece of it (0 if none): must also be completed
+    /// before this arena is reused.
+    copy_sent_in: u64,
+}
+
+/// Whether an arena (other than the current one) has no pinned pieces and all
+/// GPU work (both host submissions and early copy-queue flushes) reading from
+/// it has completed.
+fn arena_reusable(waiting: u32, sent_in: u64, finished: u64, copy_sent_in: u64, copy_done: u64) -> bool {
+    waiting == 0 && sent_in <= finished && (copy_sent_in == 0 || copy_sent_in <= copy_done)
 }
 
 /// A user's arenas.
@@ -94,12 +105,18 @@ impl Staging {
         let piece = len.max(1).next_multiple_of(16);
         if self.current.is_none_or(|i| self.arenas[i].used + piece > ARENA) {
             let finished = crate::host::finished();
+            let mut copy_done: Option<u64> = None;
             let current = self.current;
-            let free = self
-                .arenas
-                .iter()
-                .enumerate()
-                .position(|(i, a)| Some(i) != current && a.waiting == 0 && a.sent_in <= finished);
+            let free = self.arenas.iter().enumerate().position(|(i, a)| {
+                if Some(i) == current || a.waiting != 0 || a.sent_in > finished {
+                    return false;
+                }
+                if a.copy_sent_in == 0 {
+                    return true;
+                }
+                let done = *copy_done.get_or_insert_with(crate::host::copy_completed);
+                arena_reusable(a.waiting, a.sent_in, finished, a.copy_sent_in, done)
+            });
             let Some(i) = free else {
                 return Err(want(false));
             };
@@ -127,7 +144,14 @@ impl Staging {
         if len > ARENA_PIECE_MOST {
             return Err(made);
         }
-        self.arenas.push(Arena { buffer: made.buffer, data: made.data, used: 0, waiting: 0, sent_in: 0 });
+        self.arenas.push(Arena {
+            buffer: made.buffer,
+            data: made.data,
+            used: 0,
+            waiting: 0,
+            sent_in: 0,
+            copy_sent_in: 0,
+        });
         let piece = len.max(1).next_multiple_of(16);
         if self.current.is_none_or(|i| self.arenas[i].used + piece > ARENA) {
             self.current = Some(self.arenas.len() - 1);
@@ -171,6 +195,19 @@ impl Staging {
             a.sent_in = a.sent_in.max(number);
         }
     }
+
+    /// A piece cut from arena `arena` (a [`Piece`]'s) was flushed on the copy
+    /// queue ahead of a host submission, signalled at `copy_fence_val`: the
+    /// arena cannot be reused until `copy_fence` reaches `copy_fence_val` (as
+    /// well as any submission recorded in `sent_in`). Nothing for a buffer of
+    /// its own.
+    pub(crate) fn taken_by_copy(&mut self, arena: Option<usize>, copy_fence_val: u64) {
+        if let Some(i) = arena {
+            let a = &mut self.arenas[i];
+            a.waiting = a.waiting.saturating_sub(1);
+            a.copy_sent_in = a.copy_sent_in.max(copy_fence_val);
+        }
+    }
 }
 
 /// Upload memory a [`Staging::cut`] wants made: an arena, or a buffer of
@@ -182,13 +219,40 @@ pub(crate) struct Want {
     made: fn(bool, u64),
 }
 
+/// Allocates CPU-written, GPU-read staging memory.
+///
+/// Under Wine/Proton (`on_wine == true`) when `rebar_enabled == true`
+/// (`LARP_STAGING_REBAR=1`, default `0` for A/B testing) and local card
+/// memory stays within the placeable budget (`cardmem::may_place`), prefers
+/// a card-mapped buffer (`D3D12_HEAP_TYPE_GPU_UPLOAD` / ReBAR) and falls back
+/// to a standard `UPLOAD` buffer when unavailable or out of VRAM.
+fn allocate_staging<T>(
+    rebar_enabled: bool,
+    on_wine: bool,
+    within_budget: impl FnOnce() -> bool,
+    try_card: impl FnOnce() -> Option<T>,
+    try_upload: impl FnOnce() -> Option<T>,
+) -> Option<T> {
+    if rebar_enabled && on_wine && within_budget() {
+        try_card().or_else(try_upload)
+    } else {
+        try_upload()
+    }
+}
+
 impl Want {
     /// Makes it on the host, with no lock of the user's held (the host's
     /// call may wait). `None` if the host made no upload buffer.
     pub(crate) fn make(self) -> Option<Made> {
         let host = host()?;
         let bytes = if self.own { self.len } else { ARENA };
-        let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, bytes)?;
+        let (buffer, data) = allocate_staging(
+            crate::perf_flags::staging_rebar(),
+            crate::host::on_wine(),
+            || crate::cardmem::may_place(bytes),
+            || host.card_mapped_buffer(crate::hostmem::Pool::Upload, bytes),
+            || host.upload_buffer(crate::hostmem::Pool::Upload, bytes),
+        )?;
         if !self.own {
             let name = self.name;
             crate::host::name(&buffer, || name.into());
@@ -204,4 +268,111 @@ pub(crate) struct Made {
     data: *mut u8,
     own: bool,
     len: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::arena_reusable;
+
+    #[test]
+    fn arena_reusable_enforces_waiting_submission_and_copy_fence() {
+        // Still pinned by an in-flight cut/flush -> never reusable.
+        assert!(!arena_reusable(1, 5, 10, 0, 10));
+        assert!(!arena_reusable(1, 5, 10, 7, 10));
+
+        // Legacy submission-only arena (copy_sent_in == 0).
+        assert!(!arena_reusable(0, 6, 5, 0, 0));
+        assert!(arena_reusable(0, 5, 5, 0, 0));
+
+        // Early-flushed arena must wait for copy_fence even if host submission finished.
+        assert!(!arena_reusable(0, 5, 10, 8, 7));
+        assert!(arena_reusable(0, 5, 10, 8, 8));
+        assert!(arena_reusable(0, 5, 10, 8, 9));
+
+        // Mixed arena must satisfy BOTH sent_in <= finished and copy_sent_in <= copy_done.
+        assert!(!arena_reusable(0, 12, 10, 8, 10));
+        assert!(!arena_reusable(0, 10, 10, 12, 10));
+        assert!(arena_reusable(0, 10, 10, 10, 10));
+    }
+
+    #[test]
+    fn allocate_staging_gates_card_mapped_on_rebar_flag_wine_budget_and_falls_back() {
+        use super::allocate_staging;
+
+        // Opt-in flag disabled (default): must never try budget or card-mapped.
+        let mut budget_called = false;
+        let mut card_called = false;
+        let got = allocate_staging(
+            false,
+            true,
+            || {
+                budget_called = true;
+                true
+            },
+            || {
+                card_called = true;
+                Some("card_mapped")
+            },
+            || Some("upload"),
+        );
+        assert_eq!(got, Some("upload"));
+        assert!(!budget_called);
+        assert!(!card_called);
+
+        // Opt-in flag enabled under Wine + within budget: prefers card-mapped.
+        let mut fallback_called = false;
+        let got = allocate_staging(
+            true,
+            true,
+            || true,
+            || Some("card_mapped"),
+            || {
+                fallback_called = true;
+                Some("upload")
+            },
+        );
+        assert_eq!(got, Some("card_mapped"));
+        assert!(!fallback_called);
+
+        // Falls back to upload if card-mapped fails.
+        assert_eq!(
+            allocate_staging(true, true, || true, || None, || Some("upload")),
+            Some("upload")
+        );
+
+        // Over budget under Wine: skips card-mapped.
+        let mut card_called = false;
+        let got = allocate_staging(
+            true,
+            true,
+            || false,
+            || {
+                card_called = true;
+                Some("card_mapped")
+            },
+            || Some("upload"),
+        );
+        assert_eq!(got, Some("upload"));
+        assert!(!card_called);
+
+        // Native Windows even with flag enabled: skips budget and card-mapped.
+        let mut budget_called = false;
+        let mut card_called = false;
+        let got = allocate_staging(
+            true,
+            false,
+            || {
+                budget_called = true;
+                true
+            },
+            || {
+                card_called = true;
+                Some("card_mapped")
+            },
+            || Some("upload"),
+        );
+        assert_eq!(got, Some("upload"));
+        assert!(!budget_called);
+        assert!(!card_called);
+    }
 }

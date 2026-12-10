@@ -112,6 +112,8 @@
 //
 // Names are from what the console code does with each value; what the title calls them is not known.
 
+#include "view_heap_layout.hlsli"
+
 cbuffer UserData : register(b0, space0) { uint4 ud[2]; };
 
 // The lists of host view slots view tables are read through (README "Descriptors").
@@ -121,9 +123,7 @@ ByteAddressBuffer table_lists : register(t252, space1);
 // the heap, except where the sum passes 2^32, as the translation does.
 ByteAddressBuffer view_shifts : register(t253, space1);
 
-static const uint NULL_SLOT = 999999u;        // the heap's null slot
-static const uint TITLE_SLOTS_END = 606782u;  // the null slot that ends the title's slots
-static const uint HEAP_VIEW_SLOT = 606783u;   // the raw view of the title's graphics heap
+static const uint TITLE_SLOTS_END = TITLE_LIMIT;  // the null slot that ends the title's slots
 static const uint MAX_BYTE = 2147483584u;     // the translation's bound on a raw byte offset
 
 // The view slot of the descriptor at byte `b` of a table (`table` its user-data dword).
@@ -288,27 +288,16 @@ bool pixel_position(uint table0, uint table1, uint consts, uint px, uint py, out
     return true;
 }
 
-// Per lane t: its position (x, y, z, the float's bits; 0 for a lane that is not valid) and 1 when it
-// is valid; its mask set, view and decal part.
-groupshared uint4 lane_pos[64];
+// Per-wave reduction slots (up to 16 waves for min wave size 4 in a 64-thread group;
+// 2 waves on Wave32, 1 wave on Wave64) and per-lane mask set, view and decal part.
+static const uint MAX_WAVES = 16u;
+groupshared float3 wave_sum[MAX_WAVES];
+groupshared uint wave_count[MAX_WAVES];
+groupshared uint wave_first[MAX_WAVES];
+groupshared float wave_far2[MAX_WAVES];
 groupshared uint4 lane_part[64];
 // The tile's mask, a bit per decal: the console's group memory words 0-3.
 groupshared uint mask_words[4];
-
-// 0xec4-0xfb0: the sums of the 64 lanes' positions, as the console's reduction adds them: a pairwise
-// tree over the lanes in order (float addition commutes exactly, so each step's operand order does not
-// matter, only the grouping).
-float3 tree_sum()
-{
-    precise float3 s8[8];
-    [unroll] for (uint g = 0u; g < 8u; g++) {
-        precise float3 x[8];
-        [unroll] for (uint k = 0u; k < 8u; k++) x[k] = asfloat(lane_pos[8u * g + k].xyz);
-        s8[g] = ((x[0] + x[1]) + (x[2] + x[3])) + ((x[4] + x[5]) + (x[6] + x[7]));
-    }
-    precise float3 r = ((s8[0] + s8[1]) + (s8[2] + s8[3])) + ((s8[4] + s8[5]) + (s8[6] + s8[7]));
-    return r;
-}
 
 // 0xfcc-0xfe0: a valid lane's squared distance from the mean.
 float squared_distance(float3 p, float3 mean)
@@ -347,35 +336,54 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
     bool valid = false;
     if (inside) valid = pixel_position(table0, table1, consts, px, py, pos, part);
 
-    // Meeting 1: every lane's position, for the sums, the count, the first valid lane and the radius.
-    lane_pos[t] = valid ? uint4(asuint(pos), 1u) : uint4(0u, 0u, 0u, 0u);
+    // Meeting 1: wave-level sum, count, and first valid lane, reduced across waves via groupshared.
+    uint lane_count = WaveGetLaneCount();
+    uint wave_n = (64u + lane_count - 1u) / lane_count;
+    uint wave_id = t / lane_count;
+
+    precise float3 w_sum = float3(
+        WaveActiveSum(valid ? pos.x : 0.0f),
+        WaveActiveSum(valid ? pos.y : 0.0f),
+        WaveActiveSum(valid ? pos.z : 0.0f));
+    uint w_count = WaveActiveCountBits(valid);
+    uint w_first = WaveActiveMin(valid ? t : 64u);
+    if (WaveIsFirstLane()) {
+        wave_sum[wave_id] = w_sum;
+        wave_count[wave_id] = w_count;
+        wave_first[wave_id] = w_first;
+    }
     lane_part[t] = part;
     GroupMemoryBarrierWithGroupSync();
 
-    if (inside) {
-        // 0xfb4, 0x1044: the valid lanes' count and the first of them.
-        uint count = 0u, first = 64u;
-        [loop] for (uint j = 0u; j < 64u; j++) {
-            uint w = lane_pos[j].w;
-            count += w;
-            if (w != 0u && first == 64u) first = j;
-        }
-        // 0x108c-0x1098: the decals are tested when a lane is valid.
-        if (count != 0u) {
-            // 0xec4-0xfc8: the mean position.
-            float3 sum = tree_sum();
-            precise float rc = 1.0f / float(count & 0xffu);   // v_cvt_f32_ubyte0, v_rcp_iflag_f32
-            precise float3 mean = sum * rc;
-            // 0xfcc-0x1038, 0x1058: the radius, the largest distance of a valid lane from the mean.
-            precise float far2 = asfloat(0xff800000u);
-            [loop] for (uint k = 0u; k < 64u; k++) {
-                uint4 r = lane_pos[k];
-                if (r.w != 0u) far2 = max(far2, squared_distance(asfloat(r.xyz), mean));
-            }
-            precise float radius = sqrt(far2);
-            // 0x1060-0x1068: the first valid lane's mask set, view and decal part.
-            uint4 fp = lane_part[first];
-            uint mask_set = fp.x, view = fp.y, decal_part = fp.z;
+    uint count = 0u;
+    uint first = 64u;
+    precise float3 sum = float3(0.0f, 0.0f, 0.0f);
+    for (uint w = 0u; w < wave_n; w++) {
+        count += wave_count[w];
+        first = min(first, wave_first[w]);
+        sum += wave_sum[w];
+    }
+
+    // 0xec4-0xfc8, 0xfcc-0x1058: mean position and radius across valid lanes.
+    precise float rc = (count != 0u) ? (1.0f / float(count & 0xffu)) : 0.0f;   // v_cvt_f32_ubyte0, v_rcp_iflag_f32
+    precise float3 mean = sum * rc;
+    precise float d2_self = asfloat(0xff800000u);
+    if (valid) d2_self = squared_distance(pos, mean);
+    precise float w_far2 = WaveActiveMax(d2_self);
+    if (WaveIsFirstLane()) wave_far2[wave_id] = w_far2;
+    GroupMemoryBarrierWithGroupSync();
+
+    precise float far2 = asfloat(0xff800000u);
+    for (uint w2 = 0u; w2 < wave_n; w2++) {
+        far2 = max(far2, wave_far2[w2]);
+    }
+
+    // 0x108c-0x1098: the decals are tested when a lane is valid.
+    if (inside && count != 0u) {
+        precise float radius = sqrt(max(far2, 0.0f));
+        // 0x1060-0x1068: the first valid lane's mask set, view and decal part.
+        uint4 fp = lane_part[first];
+        uint mask_set = fp.x, view = fp.y, decal_part = fp.z;
 
             // 0x10b8-0x1188: the view's record: the decal mask chosen by mask_set (448), the origin (128)
             // and extent (144) of the boxes' packed positions, the first decal of the mask (160).
@@ -419,7 +427,6 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
                 i += 64u;
                 if (i > 127u) break;   // 0x12b4-0x12cc: i starts at t < 64, so two passes
             }
-        }
     }
 
     // Meeting 2: the ORs of every lane before threads 0-3 read the words.

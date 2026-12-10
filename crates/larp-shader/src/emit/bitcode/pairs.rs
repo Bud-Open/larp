@@ -177,9 +177,12 @@ impl Module {
     /// dword, the group meets, each wave's first lane adds 64 and the wave takes what it
     /// found. In the entry block, which every thread runs.
     pub fn pair_lanes(&mut self, counter: Option<(V, u32, u32)>) -> Result<(), Why> {
-        // (no group memory but the counter's)
+        // (no group memory or mutable thread-private globals like `loop_stuck`, which would
+        // leak state between paired console lanes `n` and `n + 32`)
         let own = counter.map(|c| c.0);
-        if (0..self.globals.len()).any(|g| self.globals[g].init.is_none() && own != Some(V::Global(g as u32))) {
+        if (0..self.globals.len())
+            .any(|g| (self.globals[g].init.is_none() || self.globals[g].mutable) && own != Some(V::Global(g as u32)))
+        {
             return Err(MEMORY);
         }
         let (rpo, preds, _) = self.analyze();
@@ -440,7 +443,9 @@ impl Module {
             map_operands(&mut op, |v| *v = p.at(*v, lane));
             p.m.insts[i as usize].op = op;
         }
-        self.well_formed()
+        self.well_formed()?;
+        self.paired = true;
+        Ok(())
     }
 
     /// The declaration of `dx.op.<name>` returning `ret` for `params` after the code.
@@ -707,6 +712,12 @@ impl Pairing<'_> {
         out.push(i);
         if twice {
             let second = self.m.make(out, inst.ty, b);
+            if self.m.pure_reads.contains(&i) {
+                self.m.mark_pure(second);
+            }
+            if self.m.strict_fp.contains(&i) {
+                self.m.mark_strict_fp(second);
+            }
             self.map.insert(i, [V::Inst(i), second]);
         }
         Ok(())

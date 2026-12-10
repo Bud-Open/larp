@@ -1,4 +1,11 @@
-# larp (Community Enhanced Fork)
+# larp (Custom Linux-Tested Branch — `custom/v10.2.1`)
+
+> [!WARNING]
+> **Linux-Only Testing & Experimental Snow Notice / 仅 Linux 实测与下雪系统未完善说明**
+> - **This custom branch (`custom/v10.2.1`) has ONLY been built and tested on Linux** (Wayland / Proton + vkd3d-proton + NVIDIA RTX 5090, 4K DLSS Quality + Hardware DXR + HDR10 + DLSS 4X FG).
+> - **Native Windows and AMD GPUs have NOT been tested on this branch.** Use on non-Linux or non-NVIDIA setups at your own risk.
+> - **Snow / Blizzard System is Still Work-in-Progress (Incomplete) / 目前下雪系统仍未完善**：The built-in snowfall, ground snow, and blizzard presets are an early experimental preview (rigid asphalt roads currently use flat surface overlay + POM footprints and cannot yet physically raise the snow surface to submerge ankles/tires; a full 3D physical snow overhaul is planned for the future).
+> - **说明文档**：[**中文完整说明 (`CUSTOM_BRANCH.zh-CN.md`)**](CUSTOM_BRANCH.zh-CN.md) | [**English Notes (`CUSTOM_BRANCH.md`)**](CUSTOM_BRANCH.md) | [**雪地/暴风雪着色器编译指南 (`shaders/snow-enhanced/README.zh-CN.md`)**](shaders/snow-enhanced/README.zh-CN.md) | [**独立解耦下雪补丁分支 (`feat/snow-and-blizzard`)**](https://github.com/Bud-Open/larp/tree/feat/snow-and-blizzard)
 
 A modified version of [VIctory](https://github.com/Marvisak/VIctory), a
 compatibility layer that runs an Xbox Series title natively on Windows from

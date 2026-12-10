@@ -236,7 +236,7 @@ pub(crate) fn registering(start: usize, len: usize) -> crate::shadow::Registered
             c.decided = Some(Err(crate::bufobj::Out::ReadbackObject));
             CREATING.with(|cell| cell.set(Some(c)));
             crate::copyback::readbacks::created(start, len, coherent);
-            return Registered::Taken(true);
+            return Registered::Taken { initial_data: true, ring: false };
         }
     }
     let candidate = c.allocates
@@ -266,7 +266,9 @@ pub(crate) fn registering(start: usize, len: usize) -> crate::shadow::Registered
     } else if c.allocates && len > 0 && c.mem_flags & 0x1F80 != 0x980 {
         let decided = crate::bufobj::decide(class_bind(&c), c.mem_flags, start, len);
         c.decided = Some(decided);
-        decided.ok().map(|heap| crate::bufobj::Object::new(start, len, c.bind, c.mem_flags, heap, true, false))
+        decided.ok().map(|heap| {
+            crate::bufobj::Object::new(start, len, c.bind, c.mem_flags, heap, true, false, c.ring || c.object_ring)
+        })
     } else {
         None
     };
@@ -281,7 +283,11 @@ pub(crate) fn registering(start: usize, len: usize) -> crate::shadow::Registered
         OBJECT.with(|o| *o.borrow_mut() = Some(object.clone()));
         return Registered::Uploaded(object);
     }
-    if taken { Registered::Taken(c.initial_data) } else { Registered::Mirrored }
+    if taken {
+        Registered::Taken { initial_data: c.initial_data, ring: c.ring || c.taken_ring }
+    } else {
+        Registered::Mirrored
+    }
 }
 
 /// At the return of a creation that allocated `resource`'s memory: the
@@ -311,8 +317,16 @@ fn object_created(resource: &Resource) -> bool {
             c.decided = Some(decided);
             CREATING.with(|cell| cell.set(Some(c)));
             decided.ok().map(|heap| {
-                let object =
-                    crate::bufobj::Object::new(resource.memory, resource.len, c.bind, c.mem_flags, heap, false, false);
+                let object = crate::bufobj::Object::new(
+                    resource.memory,
+                    resource.len,
+                    c.bind,
+                    c.mem_flags,
+                    heap,
+                    false,
+                    false,
+                    c.ring || c.object_ring,
+                );
                 crate::shadow::register_object(object.clone());
                 object
             })
@@ -422,7 +436,9 @@ pub fn created_borrowed(resource: Resource) {
             }
         })
     };
-    let object = decided.ok().map(|heap| crate::bufobj::Object::new(start, len, c.bind, c.mem_flags, heap, false, true));
+    let object = decided.ok().map(|heap| {
+        crate::bufobj::Object::new(start, len, c.bind, c.mem_flags, heap, false, true, c.ring || c.object_ring)
+    });
     let decided = match &object {
         Some(object) if crate::bufobj::created_borrowed(object) => {
             crate::shadow::register_object(object.clone());

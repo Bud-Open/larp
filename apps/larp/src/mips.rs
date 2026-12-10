@@ -53,7 +53,7 @@
 //! name texture memory call this module ([`ramp_address`], [`ramp_layout`]).
 //! One reader takes no plain image: `tex_rows_u32_read_from_memory_q` reads
 //! the texture's memory itself, linearly, and is given the memory's start
-//! as it was placed, rebuilt by the layer ([`rows_from_memory`]). A view of
+//! as it was placed ([`rows_from_memory`]). A view of
 //! any texture whose address is a handle is the layer's view of the handle,
 //! with a resource object or without one ([`placed_view`]).
 //!
@@ -594,12 +594,13 @@ fn release_in_place(handle: u64) {
     layer::release(handle);
 }
 
-/// The in-place handle `handle` holds the levels from entry `first` on.
-fn set_levels(handle: u64, first: u32) {
+/// Opens a change to the levels from `first` on and returns the exclusive end of the read range.
+fn set_levels(handle: u64, first: u32) -> Option<u32> {
     if layer::is_handle(handle) {
-        layer::set_levels(handle, first);
+        layer::set_levels(handle, first)
     } else {
         warn(Warn::NotHandle, || format!("an in-place texture's memory is no handle ({handle:#x})"));
+        None
     }
 }
 
@@ -805,12 +806,16 @@ fn commit_levels(t: &At, texinfo: usize, entry: Entry) {
     } else if n < cur {
         // 0x1443C4945: in place -> in place, the slot texture's handle grows.
         let handle = self::memory(slot.texture());
-        set_levels(handle, class.first(w));
-        (handle, cur)
+        let held = set_levels(handle, class.first(w)).map_or(cur, |end| class.entries().saturating_sub(end));
+        (handle, held)
     } else {
         // 0x1443C48C1: whole -> in place, every level into the new handle.
         (entry.memory(), 0)
     };
+    if held >= w {
+        layer::issued(handle);
+        return;
+    }
     // The layer may have the new level set on the card: then no read.
     let wants = layer::wants_reads(handle);
     // 0x1443C4962
@@ -828,26 +833,19 @@ fn commit_levels(t: &At, texinfo: usize, entry: Entry) {
             return;
         }
     }
-    if (held as u8) < (w as u8) {
-        let mut k = held;
-        loop {
-            k += 1;
-            let at = class.first(k);
-            // SAFETY: the title's texinfo; `tex_mip_class_level_bytes(its
-            // first dword, level entry)`.
-            let level = unsafe { t.call2(t.m.calls.level_bytes, u64::from(get::<u32>(texinfo)), u64::from(at)) } as u32;
-            if slices != 0 {
-                let part = level & 0xFFF_0000;
-                let mut from = 0u32;
-                for slice in 0..u32::from(slices) {
-                    let to = u32::from(class.offset(at)).wrapping_add(slice.wrapping_mul(u32::from(class.stride()))) << 12;
-                    // 0x1443C4B41
-                    t.read_for(handle, wants, texinfo, at, from, to, part);
-                    from = from.wrapping_add(part);
-                }
-            }
-            if k == w {
-                break;
+    for k in held + 1..=w {
+        let at = class.first(k);
+        // SAFETY: the title's texinfo; `tex_mip_class_level_bytes(its
+        // first dword, level entry)`.
+        let level = unsafe { t.call2(t.m.calls.level_bytes, u64::from(get::<u32>(texinfo)), u64::from(at)) } as u32;
+        if slices != 0 {
+            let part = level & 0xFFF_0000;
+            let mut from = 0u32;
+            for slice in 0..u32::from(slices) {
+                let to = u32::from(class.offset(at)).wrapping_add(slice.wrapping_mul(u32::from(class.stride()))) << 12;
+                // 0x1443C4B41
+                t.read_for(handle, wants, texinfo, at, from, to, part);
+                from = from.wrapping_add(part);
             }
         }
     }
@@ -894,7 +892,7 @@ fn drop_levels(t: &At, texinfo: usize, entry: Entry, counter: &mut i32) {
     } else {
         // 0x1443C4F6D: in place, to fewer.
         let handle = self::memory(slot.texture());
-        set_levels(handle, class.first(w));
+        let _ = set_levels(handle, class.first(w));
         layer::issued(handle);
         if u32::from(slot.resident()) > w {
             slot.set_resident(w);
@@ -1681,11 +1679,13 @@ extern "system" fn init_loaded(texture: u64, map: u64) -> u64 {
         } else {
             let mut desc = Block::<56>::new();
             t.d3d_desc(&mut desc, tex + 0x38, bind);
+            let (rows, words) = row_dimensions(get::<u16>(tex + 0x38));
             Some(layer::hand_out_loaded(&layer::Loaded {
                 texture: tex,
                 desc: std::array::from_fn(|i| desc.get32(4 * i)),
                 memory: memory as usize,
                 size: u64::from(size),
+                row_prefix_len: (rows * words * 4) as usize,
             }))
         };
         // placement {0, 0, memory, count * stride}, dword +32 and byte +36 0.
@@ -2247,6 +2247,12 @@ static ROWS_MEMORY: LazyLock<std::sync::RwLock<HashMap<u64, std::sync::Arc<[u8]>
 /// The value that ends a row before its length (0x14404D959).
 const ROW_END: u32 = 0xFFFF_BBFF;
 
+/// The number of rows and words per row encoded in the title's width.
+fn row_dimensions(width: u16) -> (u32, u32) {
+    let shift = 8 - (width & 7);
+    (u32::from(width) >> shift, 1 << shift)
+}
+
 /// In place of `tex_rows_u32_read_from_memory_q(object)` 0x14404D770: the
 /// rows of dwords an archetype extension object keeps ({+0x20 capacity,
 /// +0x24 count, +0x28 rows of {count, count, values}}), read once per
@@ -2254,9 +2260,8 @@ const ROW_END: u32 = 0xFFFF_BBFF;
 /// memory and a view of its own. The title reads them at the address in
 /// the texture's memory field (+0x18), linearly, with no layout object:
 /// `width >> (8 - (width & 7))` rows of `0x100 >> (width & 7)` dwords, each
-/// up to the first [`ROW_END`]. A loaded texture's field holds a handle, and
-/// the bytes are the layer's rebuilding of the memory's start as it was
-/// placed (`layer::memory_start`, kept by handle); any other texture is
+/// up to the first [`ROW_END`]. A loaded texture's field holds a handle,
+/// whose placed bytes are supplied by [`rows_memory`]; any other texture is
 /// read where its memory is, as the title does. (A tracked texture's field
 /// is 0 on the console too, and the title passes over it.)
 extern "system" fn rows_from_memory(object: u64) {
@@ -2296,22 +2301,20 @@ extern "system" fn rows_from_memory(object: u64) {
         // 0x14404D81C: the first texture with a view other than the default
         // texture's, memory, and a width that gives a row.
         let default = get::<u64>(t.g(t.m.globals.default_view));
-        let (tex, width) = loop {
+        let (tex, rows, row_len) = loop {
             let tex = get::<usize>(list);
             if tex == 0 {
                 return;
             }
             list += 8;
             if get::<u64>(tex + 0x28) != default && get::<u64>(tex + 0x18) != 0 {
-                let width = u32::from(get::<u16>(tex + 0x38));
-                if width >> (8 - (width & 7)) != 0 {
-                    break (tex, width);
+                let (rows, words) = row_dimensions(get::<u16>(tex + 0x38));
+                if rows != 0 {
+                    break (tex, rows, words);
                 }
             }
         };
         // 0x14404D87B
-        let rows = width >> (8 - (width & 7));
-        let row_len = 0x100u32 >> (width & 7);
         if get::<u32>(o + 0x20) < rows {
             // 0x14404D89A: room for the rows.
             let room = t.call2(c.alloc_aligned, 8, u64::from(rows << 4));
@@ -2387,11 +2390,12 @@ extern "system" fn rows_from_memory(object: u64) {
     }
 }
 
-/// The first `len` bytes of loaded handle `handle`'s memory as placed, kept
-/// ([`ROWS_MEMORY`]). A texture the layer cannot give them for (one with a
-/// resource object, whose content the title's lists may have changed) is
-/// said by the layer and the title is stopped here.
+/// Use the original row bytes while the texture has never exposed a resource
+/// object. Otherwise use the existing reconstruction and its readback cache.
 fn rows_memory(handle: u64, len: usize) -> std::sync::Arc<[u8]> {
+    if let Some(bytes) = layer::placed_row_prefix(handle, len) {
+        return bytes;
+    }
     if let Some(bytes) = ROWS_MEMORY.read().unwrap_or_else(|e| e.into_inner()).get(&handle)
         && bytes.len() >= len
     {
@@ -2698,4 +2702,53 @@ pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod row_tests {
+    use super::*;
+
+    #[test]
+    fn loaded_rows_survive_placement_without_a_gpu_image() {
+        // One row of eight words, as in the 0x14404D956 crash. The
+        // descriptor intentionally has no host layout. All data is synthetic.
+        let (rows, words) = row_dimensions(13);
+        assert_eq!((rows, words), (1, 8));
+        let len = (rows * words * 4) as usize;
+        let mut placement: Vec<u8> = [0x12345678, ROW_END, 2, 3, 4, 5, 6, 7, 8].into_iter().flat_map(u32::to_le_bytes).collect();
+        let expected = placement[..len].to_vec();
+        let handle = layer::hand_out_loaded(&layer::Loaded {
+            texture: 0,
+            desc: [0; 14],
+            memory: placement.as_ptr() as usize,
+            size: placement.len() as u64,
+            row_prefix_len: len,
+        });
+        layer::field_names(handle, true);
+        placement.fill(0);
+        assert!(layer::memory_start(handle, len).is_none());
+        assert!(layer::placed_row_prefix(handle, len + 1).is_none());
+        let recovered = rows_memory(handle, len);
+        layer::field_names(handle, false);
+        assert!(layer::placed_row_prefix(handle, len).is_none());
+        assert_eq!(&*recovered, expected.as_slice());
+    }
+
+    #[test]
+    fn a_short_placement_supplies_only_its_original_words() {
+        // The reader stops at ROW_END, so the rest of this eight-word row
+        // need not be present. Bytes beyond the allocation must not be read.
+        let bytes: Vec<u8> = [42, ROW_END].into_iter().flat_map(u32::to_le_bytes).collect();
+        let handle = layer::hand_out_loaded(&layer::Loaded {
+            texture: 0,
+            desc: [0; 14],
+            memory: bytes.as_ptr() as usize,
+            size: bytes.len() as u64,
+            row_prefix_len: 32,
+        });
+        layer::field_names(handle, true);
+        let recovered = rows_memory(handle, 32);
+        layer::field_names(handle, false);
+        assert_eq!(&*recovered, bytes.as_slice());
+    }
 }

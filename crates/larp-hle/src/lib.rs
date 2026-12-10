@@ -28,6 +28,7 @@ macro_rules! assert_layout {
     }};
 }
 
+pub mod exitgame;
 pub mod firstperson;
 mod host;
 pub mod mousehook;
@@ -51,7 +52,12 @@ pub use larp_gpu::sharpen;
 pub use larp_gpu::console;
 pub use larp_gpu::copyback;
 pub use larp_gpu::descriptor::translate_as_host;
+pub use larp_gpu::on_wine;
 pub use larp_gpu::reflex;
+pub use larp_gpu::{fence::wait_on_address, opt_fence_wait};
+pub use larp_gpu::set_title_image;
+pub use larp_gpu::trainer;
+pub use larp_gpu::trainer_bridge;
 pub use modules::xmem::alias_pool_pages;
 pub use larp_gpu::title_wc_heap;
 pub use larp_gpu::wcdemand;

@@ -874,22 +874,39 @@ struct Setters {
 
 static SETTERS: Setters = Setters { materials: Mutex::new(Vec::new()), done: Condvar::new() };
 
-/// How many entries [`SETTERS`] holds: read by every bind with no lock, so
-/// that binds take the lock only while some setter is in flight.
-static SETTING: AtomicUsize = AtomicUsize::new(0);
+#[repr(align(64))]
+struct PaddedU64(AtomicU64);
+
+#[repr(align(64))]
+struct PaddedUsize(AtomicUsize);
+
+/// 64-bit bloom mask of materials currently in [`SETTERS`]: isolated on its
+/// own cache line and read lock-free by every bind so unrelated materials
+/// never contend on `SETTERS.materials`.
+static SETTING_MASK: PaddedU64 = PaddedU64(AtomicU64::new(0));
+
+/// Number of binds currently waiting on `SETTERS.done`, updated and checked
+/// under `SETTERS.materials` so `Setting::drop` skips `notify_all()` when
+/// nobody is waiting.
+static SETTER_WAITERS: PaddedUsize = PaddedUsize(AtomicUsize::new(0));
+
+#[inline]
+fn material_bit(material: usize) -> u64 {
+    1u64 << ((material >> 4).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58)
+}
 
 /// A setter of the material's instances in flight on this thread, from
 /// before its function to after its announcement.
 struct Setting(usize);
 
 impl Setting {
-    /// Entered before the title's function: the count's increment is a
+    /// Entered before the title's function: setting the material's bit is a
     /// locked instruction, so it is visible before any store or load of
     /// the function (the handle's store, the stamp's test).
     fn new(material: usize) -> Self {
         let mut materials = SETTERS.materials.lock().unwrap_or_else(PoisonError::into_inner);
         materials.push(material);
-        SETTING.fetch_add(1, Ordering::SeqCst);
+        SETTING_MASK.0.fetch_or(material_bit(material), Ordering::SeqCst);
         Setting(material)
     }
 }
@@ -897,17 +914,25 @@ impl Setting {
 impl Drop for Setting {
     /// Left after the setter's announcement is queued.
     fn drop(&mut self) {
-        let mut materials = SETTERS.materials.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(i) = materials.iter().position(|&m| m == self.0) {
-            materials.swap_remove(i);
+        let wake = {
+            let mut materials = SETTERS.materials.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(i) = materials.iter().position(|&m| m == self.0) {
+                materials.swap_remove(i);
+            }
+            let mut mask = 0u64;
+            for &m in materials.iter() {
+                mask |= material_bit(m);
+            }
+            SETTING_MASK.0.store(mask, Ordering::SeqCst);
+            SETTER_WAITERS.0.load(Ordering::Relaxed) != 0
+        };
+        if wake {
+            SETTERS.done.notify_all();
         }
-        SETTING.fetch_sub(1, Ordering::SeqCst);
-        drop(materials);
-        SETTERS.done.notify_all();
     }
 }
 
-/// At the end of a bind of `material`, with a setter in flight somewhere:
+/// At the end of a bind of `material`, with a matching setter bit in flight:
 /// waits until no setter of `material` is (its announcement is queued).
 fn setters_done(material: usize) {
     seen(BIND_WHILE_SETTING, 1);
@@ -916,9 +941,11 @@ fn setters_done(material: usize) {
         return;
     }
     seen(BIND_WAITED, 1);
+    SETTER_WAITERS.0.fetch_add(1, Ordering::Relaxed);
     while materials.contains(&material) {
         materials = SETTERS.done.wait(materials).unwrap_or_else(PoisonError::into_inner);
     }
+    SETTER_WAITERS.0.fetch_sub(1, Ordering::Relaxed);
 }
 
 /// The instances of the material at `material`, as its writer left them.
@@ -1106,7 +1133,7 @@ extern "system" fn material_binding(material: usize, ctx: usize, descriptor: usi
     }
     let result = original(material, ctx, descriptor);
     fence(Ordering::SeqCst);
-    if SETTING.load(Ordering::Relaxed) != 0 {
+    if SETTING_MASK.0.load(Ordering::Relaxed) & material_bit(material) != 0 {
         setters_done(material);
     }
     result

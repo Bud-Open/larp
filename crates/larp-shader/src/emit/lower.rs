@@ -20067,6 +20067,89 @@ pub(super) fn dxil_ret_count(dxil: &[u8]) -> usize {
 }
 
 #[cfg(test)]
+#[allow(dead_code)]
+pub(super) fn dxil_barrier_modes(dxil: &[u8]) -> Vec<u64> {
+    use std::collections::HashMap;
+    let mut ty_count = 0u64;
+    let mut void_ty: Option<u64> = None;
+    let mut func_ret_is_void: HashMap<u64, bool> = HashMap::new();
+    let mut const_base = 0u64;
+    let mut next_const_id = 0u64;
+    let mut in_consts = false;
+    let mut int_consts: HashMap<u64, u64> = HashMap::new();
+    let mut barrier_fn_id: Option<u64> = None;
+    let mut in_func = false;
+    let mut inst_id = 0u64;
+    let mut modes = Vec::new();
+    int_image_load_tests::dxil_records(dxil, |blk, code, ops| match blk {
+        Some(17) => match code {
+            1 | 19 => {}
+            2 => {
+                void_ty = Some(ty_count);
+                ty_count += 1;
+            }
+            21 => {
+                func_ret_is_void.insert(ty_count, void_ty == ops.get(1).copied());
+                ty_count += 1;
+            }
+            _ => ty_count += 1,
+        },
+        Some(8) if matches!(code, 7 | 8) => const_base += 1,
+        Some(11) => {
+            if !in_consts {
+                in_consts = true;
+                next_const_id = const_base;
+            }
+            match code {
+                1 => {}
+                4 if !ops.is_empty() => {
+                    let raw = ops[0];
+                    let decoded = if raw & 1 != 0 {
+                        !((raw >> 1) as i64) + 1
+                    } else {
+                        (raw >> 1) as i64
+                    };
+                    int_consts.insert(next_const_id, decoded as u64);
+                    next_const_id += 1;
+                }
+                _ => next_const_id += 1,
+            }
+        }
+        Some(14) if code == 1 && ops.len() > 1 => {
+            let name: String = ops[1..].iter().map(|&c| c as u8 as char).collect();
+            if name == "dx.op.barrier" {
+                barrier_fn_id = Some(ops[0]);
+            }
+        }
+        Some(12) => {
+            if !in_func {
+                in_func = true;
+                inst_id = if in_consts { next_const_id } else { const_base };
+            }
+            match code {
+                1 | 10 | 11 | 15 | 44 => {}
+                34 if ops.len() >= 4 => {
+                    let callee = inst_id.checked_sub(ops[3]);
+                    if callee.is_some() && callee == barrier_fn_id && ops.len() >= 6 {
+                        if let Some(mode_id) = inst_id.checked_sub(ops[5]) {
+                            if let Some(&mode) = int_consts.get(&mode_id) {
+                                modes.push(mode);
+                            }
+                        }
+                    }
+                    if !func_ret_is_void.get(&ops[2]).copied().unwrap_or(false) {
+                        inst_id += 1;
+                    }
+                }
+                _ => inst_id += 1,
+            }
+        }
+        _ => {}
+    });
+    modes
+}
+
+#[cfg(test)]
 mod w32_barrier_opt_tests {
     use super::*;
 

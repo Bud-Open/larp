@@ -205,8 +205,8 @@ thread_local! {
 /// compiler-level Wave32 dead `barrier(9)` and redundant LDS synchronization
 /// elimination (intra-block covered/RAR/dead-tail TGSM barriers in
 /// `bitcode::opt::BARRIERS`, same-constant full-word `ds_write` and identical
-/// returnless commutative atomic run coalescing in `lds_left_out`, two-value
-/// `exchange_halves_two` batching, and uniform `v_readfirstlane_b32` elision).
+/// returnless commutative atomic run coalescing in `lds_left_out`, and
+/// uniform `v_readfirstlane_b32` elision).
 /// Gated on [`host_uses_wave32`]: always returns `false` on Wave64 / non-Wave32
 /// hosts even when `LARP_W32_BARRIER_OPT=1` is set.
 /// Keyed in the shader cache via the effective activation bit in

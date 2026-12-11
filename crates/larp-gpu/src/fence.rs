@@ -335,6 +335,8 @@ fn address_wait() -> &'static AddressWait {
 
 pub(crate) fn wake_address(addr: *const c_void) {
     if let Some(wake) = address_wait().wake {
+        #[cfg(test)]
+        test_hooks::on_wake_address(addr as usize);
         // SAFETY: the live address is a key for waking blocked threads.
         unsafe { wake(addr) };
     }
@@ -349,6 +351,12 @@ pub(crate) fn wake_address(addr: *const c_void) {
 /// widths accepted by `WaitOnAddress` (1, 2, 4, or 8 bytes).
 pub unsafe fn wait_on_address(addr: *const c_void, cmp: *const c_void, size: usize, timeout_ms: u32) -> bool {
     if let Some(wait) = address_wait().wait {
+        #[cfg(test)]
+        if size == std::mem::size_of::<u64>() {
+            // SAFETY: the caller contract guarantees `cmp` is readable for `size` bytes.
+            let compared = unsafe { cmp.cast::<u64>().read_unaligned() };
+            test_hooks::before_wait_on_address(compared);
+        }
         // SAFETY: the caller passes live equally sized values.
         unsafe { wait(addr, cmp, size, timeout_ms) != 0 }
     } else {
@@ -484,6 +492,8 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
             return S_OK;
         }
     }
+    #[cfg(test)]
+    test_hooks::before_slow_waiters_lock();
     let mut waiters = Some(fence.waiters.lock().unwrap_or_else(|e| e.into_inner()));
     if fence.value.load(Ordering::Acquire) >= value {
         let signaled_unlocked = with_signal_guard(fence, || {
@@ -638,21 +648,74 @@ static FUNCTIONS: Table<24> = {
 #[cfg(test)]
 mod test_hooks {
     use std::cell::RefCell;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::thread::LocalKey;
 
     type Hook = Box<dyn FnMut()>;
+    type U64Hook = Box<dyn FnMut(u64)>;
+
+    static WAKE_WATCHER_COUNT: AtomicUsize = AtomicUsize::new(0);
+    static WAKE_WATCHERS: Mutex<Vec<(usize, Arc<AtomicUsize>)>> = Mutex::new(Vec::new());
 
     thread_local! {
         static AFTER_FAST_LOAD: RefCell<Option<Hook>> = const { RefCell::new(None) };
         static BEFORE_FAST_SET_EVENT: RefCell<Option<Hook>> = const { RefCell::new(None) };
+        static BEFORE_SLOW_WAITERS_LOCK: RefCell<Option<Hook>> = const { RefCell::new(None) };
         static ON_REWIND_DRAIN_WAIT: RefCell<Option<Hook>> = const { RefCell::new(None) };
         static BEFORE_UNLOCKED_SET_SIGNAL: RefCell<Option<Hook>> = const { RefCell::new(None) };
         static ON_SIGNAL_RELEASE_HELD: RefCell<Option<Hook>> = const { RefCell::new(None) };
+        static BEFORE_WAIT_ON_ADDRESS: RefCell<Option<U64Hook>> = const { RefCell::new(None) };
+    }
+
+    pub(super) struct WakeWatcher {
+        addr: usize,
+        count: Arc<AtomicUsize>,
+    }
+
+    impl Drop for WakeWatcher {
+        fn drop(&mut self) {
+            let mut watchers = WAKE_WATCHERS.lock().unwrap_or_else(|e| e.into_inner());
+            watchers.retain(|(a, c)| !(*a == self.addr && Arc::ptr_eq(c, &self.count)));
+            WAKE_WATCHER_COUNT.fetch_sub(1, Ordering::Release);
+        }
+    }
+
+    pub(super) fn watch_wake_address(addr: usize) -> (Arc<AtomicUsize>, WakeWatcher) {
+        let count = Arc::new(AtomicUsize::new(0));
+        WAKE_WATCHER_COUNT.fetch_add(1, Ordering::Release);
+        WAKE_WATCHERS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((addr, Arc::clone(&count)));
+        (Arc::clone(&count), WakeWatcher { addr, count })
+    }
+
+    pub(super) fn on_wake_address(addr: usize) {
+        if WAKE_WATCHER_COUNT.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let watchers = WAKE_WATCHERS.lock().unwrap_or_else(|e| e.into_inner());
+        for (watched_addr, count) in watchers.iter() {
+            if *watched_addr == addr {
+                count.fetch_add(1, Ordering::SeqCst);
+            }
+        }
     }
 
     pub(super) struct ScopedHook(&'static LocalKey<RefCell<Option<Hook>>>);
 
     impl Drop for ScopedHook {
+        fn drop(&mut self) {
+            let _ = self.0.try_with(|cell| {
+                *cell.borrow_mut() = None;
+            });
+        }
+    }
+
+    pub(super) struct ScopedU64Hook(&'static LocalKey<RefCell<Option<U64Hook>>>);
+
+    impl Drop for ScopedU64Hook {
         fn drop(&mut self) {
             let _ = self.0.try_with(|cell| {
                 *cell.borrow_mut() = None;
@@ -686,11 +749,20 @@ mod test_hooks {
     pub(super) fn on_before_fast_set_event(f: impl FnMut() + 'static) -> ScopedHook {
         install(&BEFORE_FAST_SET_EVENT, f)
     }
+    pub(super) fn on_before_slow_waiters_lock(f: impl FnMut() + 'static) -> ScopedHook {
+        install(&BEFORE_SLOW_WAITERS_LOCK, f)
+    }
     pub(super) fn on_drain_wait(f: impl FnMut() + 'static) -> ScopedHook {
         install(&ON_REWIND_DRAIN_WAIT, f)
     }
     pub(super) fn on_before_unlocked_set_signal(f: impl FnMut() + 'static) -> ScopedHook {
         install(&BEFORE_UNLOCKED_SET_SIGNAL, f)
+    }
+    pub(super) fn on_before_wait_on_address(f: impl FnMut(u64) + 'static) -> ScopedU64Hook {
+        BEFORE_WAIT_ON_ADDRESS.with(|cell| {
+            *cell.borrow_mut() = Some(Box::new(f));
+        });
+        ScopedU64Hook(&BEFORE_WAIT_ON_ADDRESS)
     }
 
     pub(super) fn after_fast_load() {
@@ -699,11 +771,26 @@ mod test_hooks {
     pub(super) fn before_fast_set_event() {
         fire(&BEFORE_FAST_SET_EVENT);
     }
+    pub(super) fn before_slow_waiters_lock() {
+        fire(&BEFORE_SLOW_WAITERS_LOCK);
+    }
     pub(super) fn on_rewind_drain_wait() {
         fire(&ON_REWIND_DRAIN_WAIT);
     }
     pub(super) fn before_unlocked_set_signal() {
         fire(&BEFORE_UNLOCKED_SET_SIGNAL);
+    }
+    pub(super) fn before_wait_on_address(compared: u64) {
+        let _ = BEFORE_WAIT_ON_ADDRESS.try_with(|cell| {
+            let hook = cell.borrow_mut().take();
+            if let Some(mut f) = hook {
+                f(compared);
+                let mut slot = cell.borrow_mut();
+                if slot.is_none() {
+                    *slot = Some(f);
+                }
+            }
+        });
     }
 
     pub(super) fn install_on_signal_release_held(f: impl FnMut() + 'static) -> ScopedHook {
@@ -1483,5 +1570,324 @@ mod tests {
             rewind_count() > before,
             "strict rewind (value < prev) must bump rewind_count"
         );
+    }
+
+    #[test]
+    fn waiter_registering_during_rewind_over_wait_on_address_gets_correct_wake() {
+        use std::sync::{Condvar, Mutex};
+        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0, WAIT_TIMEOUT};
+        use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+
+        const CONDVAR_TIMEOUT: Duration = Duration::from_secs(2);
+
+        struct RewindTestGuard {
+            gate: Arc<(Mutex<(bool, bool)>, Condvar)>,
+            pinned: Arc<ThreadSlot>,
+            stop: Arc<AtomicBool>,
+            fence_addr: usize,
+            event: usize,
+            rewinder: Option<std::thread::JoinHandle<()>>,
+            event_waiter: Option<std::thread::JoinHandle<()>>,
+            addr_waiter: Option<std::thread::JoinHandle<Vec<u64>>>,
+        }
+
+        impl Drop for RewindTestGuard {
+            fn drop(&mut self) {
+                self.stop.store(true, Ordering::Release);
+                {
+                    let (lock, cv) = &*self.gate;
+                    let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    st.1 = true;
+                    cv.notify_all();
+                }
+                self.pinned.active_fence.store(0, Ordering::Release);
+                wake_address(self.fence_addr as *const c_void);
+                if let Some(h) = self.rewinder.take() {
+                    let _ = h.join();
+                }
+                if let Some(h) = self.event_waiter.take() {
+                    let _ = h.join();
+                }
+                if let Some(h) = self.addr_waiter.take() {
+                    let _ = h.join();
+                }
+                SIGNAL_SLOTS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .retain(|s| !Arc::ptr_eq(s, &self.pinned));
+                if self.event != 0 {
+                    unsafe { CloseHandle(self.event as *mut c_void) };
+                }
+            }
+        }
+
+        fn wait_until<T>(
+            pair: &(Mutex<T>, Condvar),
+            mut pred: impl FnMut(&T) -> bool,
+            what: &str,
+        ) {
+            let (lock, cv) = pair;
+            let deadline = Instant::now() + CONDVAR_TIMEOUT;
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while !pred(&st) {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                assert!(!remaining.is_zero(), "timed out waiting for {what}");
+                let (next, res) = cv.wait_timeout(st, remaining).unwrap_or_else(|e| e.into_inner());
+                st = next;
+                assert!(!res.timed_out() || pred(&st), "timed out waiting for {what}");
+            }
+        }
+
+        // Declared before `guard` so `guard` drops first and joins every worker
+        // thread before `TestFence` frees `Fence::value`.
+        let f = TestFence::new(10);
+        let fence_addr = gpu_address(f.ptr()) as usize;
+        let ptr_val = f.ptr() as usize;
+        let (wake_calls, _wake_watcher) = test_hooks::watch_wake_address(fence_addr);
+
+        let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        assert!(!event.is_null());
+
+        let pinned = Arc::new(ThreadSlot {
+            active_fence: AtomicUsize::new(ptr_val),
+            thread_handle: 0,
+        });
+        SIGNAL_SLOTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Arc::clone(&pinned));
+
+        let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut guard = RewindTestGuard {
+            gate: Arc::clone(&gate),
+            pinned: Arc::clone(&pinned),
+            stop: Arc::clone(&stop),
+            fence_addr,
+            event: event as usize,
+            rewinder: None,
+            event_waiter: None,
+            addr_waiter: None,
+        };
+
+        let gate_hook = Arc::clone(&gate);
+        let pinned_hook = Arc::clone(&pinned);
+        let stop_rewinder = Arc::clone(&stop);
+        let gate_timed_out = Arc::new(AtomicBool::new(false));
+        let gate_timed_out_hook = Arc::clone(&gate_timed_out);
+        guard.rewinder = Some(std::thread::spawn(move || {
+            let _hook = test_hooks::on_drain_wait(move || {
+                let (lock, cv) = &*gate_hook;
+                let deadline = Instant::now() + CONDVAR_TIMEOUT;
+                let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                st.0 = true;
+                cv.notify_all();
+                while !st.1 && !stop_rewinder.load(Ordering::Acquire) {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        gate_timed_out_hook.store(true, Ordering::Release);
+                        break;
+                    }
+                    let (next, res) = cv.wait_timeout(st, remaining).unwrap_or_else(|e| e.into_inner());
+                    st = next;
+                    if res.timed_out() && !st.1 && !stop_rewinder.load(Ordering::Acquire) {
+                        gate_timed_out_hook.store(true, Ordering::Release);
+                        break;
+                    }
+                }
+                pinned_hook.active_fence.store(0, Ordering::Release);
+            });
+            assert!(set(ptr_val as This, 3));
+        }));
+
+        // Wait until `set(3)` is paused mid-rewind inside `drain_active_signals`.
+        wait_until(&gate, |st| st.0, "rewinder drain pause");
+        assert_eq!(fence(f.ptr()).rewind_seq.load(Ordering::Acquire) & 1, 1);
+        assert_eq!(wake_calls.load(Ordering::SeqCst), 0);
+
+        // Register a COM event waiter and handshake deterministically on the slow
+        // registration path (past the lock-free `rewind_seq` pre-screen, about to
+        // lock `fence.waiters` held by `rewinder`).
+        let ev_val = event as usize;
+        let com_slow = Arc::new((Mutex::new(false), Condvar::new()));
+        let com_slow_hook = Arc::clone(&com_slow);
+        guard.event_waiter = Some(std::thread::spawn(move || {
+            let _hook = test_hooks::on_before_slow_waiters_lock(move || {
+                let (lock, cv) = &*com_slow_hook;
+                *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                cv.notify_all();
+            });
+            assert_eq!(
+                set_event_on_completion(ptr_val as This, 8, ev_val as *mut c_void),
+                S_OK
+            );
+        }));
+
+        wait_until(&com_slow, |entered| *entered, "COM waiter entering slow path");
+
+        // Concurrently wait over `WaitOnAddress` for value >= 8, recording the
+        // compared value passed to `wait_on_address` (`(saw_cmp_10, saw_3, saw_cmp_3)`).
+        let addr_state = Arc::new((Mutex::new((false, false, false)), Condvar::new()));
+        let addr_state_t = Arc::clone(&addr_state);
+        let stop_addr = Arc::clone(&stop);
+        guard.addr_waiter = Some(std::thread::spawn(move || -> Vec<u64> {
+            let addr = fence_addr as *const AtomicU64;
+            let mut observed = unsafe { &*addr }.load(Ordering::Acquire);
+            assert_eq!(observed, 10);
+            let mut seen = Vec::new();
+            let hook_state = Arc::clone(&addr_state_t);
+            let _wait_hook = test_hooks::on_before_wait_on_address(move |compared| {
+                let (lock, cv) = &*hook_state;
+                let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                if compared == 10 {
+                    st.0 = true;
+                } else if compared == 3 {
+                    st.2 = true;
+                }
+                cv.notify_all();
+            });
+            while !stop_addr.load(Ordering::Acquire) {
+                // SAFETY: `addr` points to `Fence::value`, live until `guard` joins before `f` drops.
+                let woken = unsafe {
+                    wait_on_address(
+                        addr.cast(),
+                        (&raw const observed).cast(),
+                        std::mem::size_of::<u64>(),
+                        2_000,
+                    )
+                };
+                if stop_addr.load(Ordering::Acquire) {
+                    return seen;
+                }
+                assert!(woken, "WaitOnAddress must wake rather than time out");
+                let now = unsafe { &*addr }.load(Ordering::Acquire);
+                if now != observed {
+                    seen.push(now);
+                    observed = now;
+                    if now == 3 {
+                        let (lock, cv) = &*addr_state_t;
+                        lock.lock().unwrap_or_else(|e| e.into_inner()).1 = true;
+                        cv.notify_all();
+                    }
+                }
+                if seen.contains(&3) && observed >= 8 {
+                    return seen;
+                }
+            }
+            seen
+        }));
+
+        // Wait until `addr_waiter` enters `wait_on_address` comparing against 10.
+        wait_until(&addr_state, |st| st.0, "WaitOnAddress entering with cmp=10");
+
+        // Release rewind; `rewinder` must call `WakeByAddressAll` once and both
+        // waiters must stay unreached for target 8 at `value == 3`.
+        {
+            let (lock, cv) = &*gate;
+            lock.lock().unwrap_or_else(|e| e.into_inner()).1 = true;
+            cv.notify_all();
+        }
+        guard.rewinder.take().unwrap().join().unwrap();
+        assert!(
+            !gate_timed_out.load(Ordering::Acquire),
+            "rewinder drain gate timed out before main released it"
+        );
+        guard.event_waiter.take().unwrap().join().unwrap();
+        assert_eq!(value(f.ptr()), 3);
+        assert_eq!(wake_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(unsafe { WaitForSingleObject(event, 0) }, WAIT_TIMEOUT);
+
+        // Wait until `addr_waiter` has both observed rewound value `3` AND entered
+        // `wait_on_address` comparing against `3` before publishing `8`.
+        wait_until(
+            &addr_state,
+            |st| st.1 && st.2,
+            "WaitOnAddress observing 3 and re-entering with cmp=3",
+        );
+
+        // Post-rewind signal to 8 must wake both the COM waiter and the WaitOnAddress waiter.
+        assert_eq!(signal(f.ptr(), 8), S_OK);
+        assert_eq!(wake_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(unsafe { WaitForSingleObject(event, 1_000) }, WAIT_OBJECT_0);
+        let seen = guard.addr_waiter.take().unwrap().join().unwrap();
+        assert!(seen.contains(&3), "WaitOnAddress waiter should observe rewind 3: {seen:?}");
+        assert_eq!(seen.last().copied(), Some(8));
+    }
+
+    #[test]
+    fn failed_rewind_drain_releases_no_held_queue_work_and_keeps_wait_on_address_quiet() {
+        use crate::queue::{QueueDesc, create as queue_create};
+
+        let f = TestFence::new(10);
+        let progress = TestFence::new(0);
+        let fence_addr = f.ptr() as usize;
+        let wake_addr = gpu_address(f.ptr()) as usize;
+        let (wake_calls, _wake_watcher) = test_hooks::watch_wake_address(wake_addr);
+
+        // Hold real queue work behind `f`: queue waits for `f >= 12` before signaling `progress = 99`.
+        // SAFETY: `QueueDesc` is `#[repr(C)]` of four 32-bit integers (`kind=0`).
+        let desc: QueueDesc = unsafe { std::mem::zeroed() };
+        let queue_iid = crate::object::guid(
+            0x0ec870a6,
+            0x5d7e,
+            0x4c22,
+            [0x8c, 0xfc, 0x5b, 0xaa, 0xe0, 0x76, 0x16, 0xed],
+        );
+        let mut q: This = std::ptr::null();
+        assert_eq!(queue_create(std::ptr::null(), &raw const desc, &queue_iid, &mut q), S_OK);
+        let q_signal: extern "system" fn(This, This, u64) -> HRESULT =
+            unsafe { std::mem::transmute(*(*q).table().add(14)) };
+        let q_wait: extern "system" fn(This, This, u64) -> HRESULT =
+            unsafe { std::mem::transmute(*(*q).table().add(15)) };
+        assert_eq!(q_wait(q, f.ptr(), 12), S_OK);
+        assert_eq!(q_signal(q, progress.ptr(), 99), S_OK);
+        assert_eq!(value(progress.ptr()), 0);
+
+        // Pin an unverified slot so rewind `10 -> 3` runs the full drain timeout
+        // (`REWIND_DRAIN_TIMEOUT`) and fails closed.
+        let pinned = Arc::new(ThreadSlot {
+            active_fence: AtomicUsize::new(fence_addr),
+            thread_handle: 0,
+        });
+        SIGNAL_SLOTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Arc::clone(&pinned));
+
+        let release_held_calls = Arc::new(AtomicUsize::new(0));
+        let calls_hook = Arc::clone(&release_held_calls);
+        let _hook = test_hooks::install_on_signal_release_held(move || {
+            calls_hook.fetch_add(1, Ordering::SeqCst);
+        });
+
+        // Fail-closed rewind across the full drain period must return E_FAIL,
+        // leave fence at 10, release NO held queue work, and emit ZERO
+        // `WakeByAddressAll` calls.
+        assert_eq!(signal(f.ptr(), 3), E_FAIL);
+        assert_eq!(value(f.ptr()), 10);
+        assert_eq!(wake_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(release_held_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(value(progress.ptr()), 0);
+
+        SIGNAL_SLOTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|s| !Arc::ptr_eq(s, &pinned));
+
+        // Once unpinned, rewind succeeds (emits WakeByAddressAll, still < 12 ->
+        // held queue work stays held) and reaching 12 releases it.
+        assert_eq!(signal(f.ptr(), 3), S_OK);
+        assert_eq!(value(f.ptr()), 3);
+        assert_eq!(wake_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(release_held_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(value(progress.ptr()), 0);
+        assert_eq!(signal(f.ptr(), 12), S_OK);
+        assert_eq!(wake_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(value(progress.ptr()), 99);
+
+        // Release COM ref on `q`.
+        let rel: extern "system" fn(This) -> u32 =
+            unsafe { std::mem::transmute(*(*q).table().add(2)) };
+        rel(q);
     }
 }

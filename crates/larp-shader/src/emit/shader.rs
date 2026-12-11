@@ -21,6 +21,9 @@ thread_local! {
     /// `(sampler, nonuniform)` of each view-heap handle made on this thread
     /// ([`Shader::heap_handle`]), for tests.
     pub(crate) static HEAP_HANDLES: std::cell::RefCell<Vec<(bool, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// For tests: override `super::shader_opt()` pass mask deterministically
+    /// (independent of process `LARP_SHADER_OPT`).
+    pub(crate) static TEST_OPT_MASK: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
 /// Where the shader reads its user data: `b0` in this space.
@@ -867,7 +870,11 @@ impl Shader {
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
-        let passes = effective_module_passes(super::shader_opt() & super::bitcode::opt::MODULE);
+        #[cfg(test)]
+        let base_passes = TEST_OPT_MASK.get().unwrap_or_else(super::shader_opt);
+        #[cfg(not(test))]
+        let base_passes = super::shader_opt();
+        let passes = effective_module_passes(base_passes & super::bitcode::opt::MODULE);
         if passes != 0 {
             self.m.optimise(passes);
             let used = self.m.usage();

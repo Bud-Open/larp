@@ -4316,4 +4316,287 @@ mod gpu {
             );
         }
     }
+
+    /// Wave32 `MASKED_SELECT` pass-on vs pass-off runtime parity for a selected value (`s1`)
+    /// with a second use outside the masked path via wave-sensitive operations (`waveActiveOp`
+    /// + `waveReadLaneFirst`), alongside a genuinely masked inner select (`s_elided`) in the
+    /// same block. Also reports the actual `waveReadLaneFirst(tid)` index back to the host so
+    /// the CPU reference never assumes `tid == 0` is the lowest active wave lane.
+    #[test]
+    fn masked_select_second_wave_use_outside_masked_path_runtime_parity() {
+        use super::super::bitcode::{Attr, Bin, Term, opt, pred};
+        use super::super::shader::{Shader, TEST_OPT_MASK, flags};
+        use crate::emit::UserData;
+
+        fn validate_checked(dxil: &[u8], what: &str) -> bool {
+            let path = validator::Validator::default_path();
+            match validator::Validator::load(path.as_deref()) {
+                Ok(mut v) => {
+                    let mut copy = dxil.to_vec();
+                    v.validate(&mut copy)
+                        .unwrap_or_else(|e| panic!("{what}: dxil.dll validation failed: {e}"));
+                    true
+                }
+                Err(e) => {
+                    assert!(
+                        std::env::var_os("LARP_DXIL").is_none(),
+                        "{what}: LARP_DXIL is set ({path:?}) but validator failed to load: {e}"
+                    );
+                    false
+                }
+            }
+        }
+
+        fn build_shader(host_wave32: bool, masked_select: bool) -> HostShader {
+            let prev_w32 = lower::TEST_HOST_WAVE32.replace(Some(host_wave32));
+            let explicit_mask = if masked_select {
+                opt::MODULE
+            } else {
+                opt::MODULE & !opt::MASKED_SELECT
+            };
+            let prev_opt = TEST_OPT_MASK.replace(Some(explicit_mask));
+            struct Reset(Option<bool>, Option<u32>);
+            impl Drop for Reset {
+                fn drop(&mut self) {
+                    lower::TEST_HOST_WAVE32.set(self.0);
+                    TEST_OPT_MASK.set(self.1);
+                }
+            }
+            let _reset = Reset(prev_w32, prev_opt);
+
+            let mut s = Shader::new(false);
+            s.user_data = 4;
+            s.threads = Some([32, 1, 1]);
+            s.wave_size = Some(32);
+            s.flags |= flags::RESOURCE_HEAP | flags::WAVE_OPS;
+            let b = s.entry;
+            let i32t = s.t.i32;
+            let k0 = s.m.i32(0);
+            let k1 = s.m.i32(1);
+            let k3 = s.m.i32(3);
+            let k4 = s.m.i32(4);
+            let k7 = s.m.i32(7);
+            let k17 = s.m.i32(17);
+            let k24 = s.m.i32(24);
+            let k31 = s.m.i32(31);
+            let k_mask24 = s.m.i32(0x00FF_FFFF);
+            let k0_i8 = s.m.i8(0);
+            let m1_i8 = s.m.i8(1);
+            let iu = s.m.undef(i32t);
+
+            let ud = s.user_data_handle();
+            let cbuf_ret = s.m.named_struct("dx.types.CBufRet.i32", vec![i32t; 4]);
+            let cb = s.op(b, "cbufferLoadLegacy.i32", Attr::ReadOnly, cbuf_ret, 59, &[ud, k0]);
+            let c0 = s.m.extract(b, cb, 0);
+            let c1 = s.m.extract(b, cb, 1);
+            let c2 = s.m.extract(b, cb, 2);
+            let c3 = s.m.extract(b, cb, 3);
+
+            let lane = s.op(b, "threadIdInGroup.i32", Attr::ReadNone, i32t, 95, &[k0]);
+            let lane_xor = s.m.bin(b, Bin::Xor, lane, c3);
+            let lane_bit = s.m.bin(b, Bin::And, lane_xor, k1);
+            let pred_c = s.m.cmp(b, pred::EQ, lane_bit, k0);
+
+            let x = s.m.bin(b, Bin::Add, lane, c0);
+            let lane_17 = s.m.bin(b, Bin::Mul, lane, k17);
+            let old1 = s.m.bin(b, Bin::Add, lane_17, c1);
+            let lane_31 = s.m.bin(b, Bin::Mul, lane, k31);
+            let old2 = s.m.bin(b, Bin::Add, lane_31, k7);
+
+            // `s1` has a masked consumer (`s_elided`) AND an unmasked wave-sensitive
+            // consumer outside the masked path (`wave_sum`, `wave_first`), so it must stay.
+            // `s_elided` is only consumed on `pred_c`, so Wave32 MASKED_SELECT drops it.
+            let s1 = s.m.select(b, pred_c, x, old1);
+            let s1_plus_z = s.m.bin(b, Bin::Add, s1, c2);
+            let s_elided = s.m.select(b, pred_c, s1_plus_z, old1);
+            let scaled = s.m.bin(b, Bin::Mul, s_elided, k3);
+            let masked_out = s.m.select(b, pred_c, scaled, old2);
+
+            let wave_sum = s.op(
+                b,
+                "waveActiveOp.i32",
+                Attr::NoUnwind,
+                i32t,
+                119,
+                &[s1, k0_i8, k0_i8],
+            );
+            let wave_first = s.op(b, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[s1]);
+            let first_tid = s.op(b, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[lane]);
+            let outside_wave = s.m.bin(b, Bin::Xor, wave_sum, wave_first);
+            let out = s.m.bin(b, Bin::Xor, masked_out, outside_wave);
+            let out_low24 = s.m.bin(b, Bin::And, out, k_mask24);
+            let tid_hi = s.m.bin(b, Bin::Shl, first_tid, k24);
+            let packed = s.m.bin(b, Bin::Or, tid_hi, out_low24);
+
+            // Only the designated lowest active lane (`lane == first_tid`) writes byte 0.
+            let is_first = s.m.cmp(b, pred::EQ, lane, first_tid);
+            let store_blk = s.m.new_block();
+            let done_blk = s.m.new_block();
+            s.m.terminate(b, Term::CondBr(is_first, store_blk, done_blk));
+            let uav = s.heap_handle(store_blk, k0, false, false, (11 | 0x1000, 0));
+            let _ = s.op(
+                store_blk,
+                "rawBufferStore.i32",
+                Attr::NoUnwind,
+                s.t.void,
+                140,
+                &[uav, k0, iu, packed, iu, iu, iu, m1_i8, k4],
+            );
+            s.m.terminate(store_blk, Term::Br(done_blk));
+            s.m.terminate(done_blk, Term::Ret);
+
+            let dxil = s.finish();
+            let user_data = (0..4)
+                .map(|d| UserData {
+                    index: d,
+                    slot: 0,
+                    root: RootType::Constants,
+                    dword: d,
+                })
+                .collect();
+            HostShader {
+                stage: HwStage::Cs,
+                dxil,
+                user_data,
+                static_samplers: Vec::new(),
+                samplers: Vec::new(),
+                root_cbvs: Vec::new(),
+                root_srvs: Vec::new(),
+                root_uavs: Vec::new(),
+                root_indexed_views: Vec::new(),
+                half_views: Vec::new(),
+                half_accesses: 0,
+                lds_meetings: [0, 0],
+                constant_reads: Vec::new(),
+                slot_views: Vec::new(),
+            }
+        }
+
+        // Same Wave32 target toggling ONLY bit 128 (`MASKED_SELECT` off vs on),
+        // plus Wave64 gate control (`host_wave32 = false`).
+        let w32_off = build_shader(true, false);
+        let w32_on = build_shader(true, true);
+        let w64_off = build_shader(false, false);
+        let w64_on = build_shader(false, true);
+
+        let shape_w32_off = lower::dxil_masked_select_shape(&w32_off.dxil);
+        let shape_w32_on = lower::dxil_masked_select_shape(&w32_on.dxil);
+        assert_eq!(
+            shape_w32_off,
+            (3, true, true),
+            "Wave32 pass-off must emit 3 selects and feed select `s1` to both wave ops"
+        );
+        assert_eq!(
+            shape_w32_on,
+            (2, true, true),
+            "Wave32 pass-on must elide `s_elided` (3 -> 2 selects) while keeping `s1` consumed by waveActiveOp and waveReadLaneFirst"
+        );
+        assert_ne!(
+            w32_on.dxil, w32_off.dxil,
+            "Wave32 pass-on vs pass-off must differ solely from eliding `s_elided`"
+        );
+        assert_eq!(
+            w64_on.dxil, w64_off.dxil,
+            "Wave64 host must mask out MASKED_SELECT so bit 128 is a bit-exact no-op"
+        );
+
+        let mut validated = 0usize;
+        for (name, dxil) in [
+            ("w32_off", &w32_off.dxil),
+            ("w32_on", &w32_on.dxil),
+            ("w64_off", &w64_off.dxil),
+            ("w64_on", &w64_on.dxil),
+        ] {
+            if validate_checked(dxil, name) {
+                validated += 1;
+            }
+        }
+        assert!(
+            std::env::var_os("LARP_DXIL").is_none() || validated == 4,
+            "expected all 4 DXIL variants validated by dxil.dll, got {validated}"
+        );
+
+        let cases = [
+            [11u32, 23, 5, 0],
+            [11, 23, 5, 1],
+            [100, 7, 13, 0],
+            [0, 999, 3, 1],
+        ];
+        let expected_for = |[c0, c1, c2, c3]: [u32; 4], first_tid: u32| -> u32 {
+            let mut s1_lanes = [0u32; 32];
+            for lane in 0..32u32 {
+                let pred_c = ((lane ^ c3) & 1) == 0;
+                let x = lane.wrapping_add(c0);
+                let old1 = lane.wrapping_mul(17).wrapping_add(c1);
+                s1_lanes[lane as usize] = if pred_c { x } else { old1 };
+            }
+            let wave_sum = s1_lanes
+                .iter()
+                .copied()
+                .fold(0u32, u32::wrapping_add);
+            let f = first_tid as usize;
+            let wave_first = s1_lanes[f];
+            let first_pred = ((first_tid ^ c3) & 1) == 0;
+            let first_masked = if first_pred {
+                s1_lanes[f].wrapping_add(c2).wrapping_mul(3)
+            } else {
+                first_tid.wrapping_mul(31).wrapping_add(7)
+            };
+            (first_masked ^ wave_sum ^ wave_first) & 0x00FF_FFFF
+        };
+
+        let _one = super::super::host::GPU_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut ran = 0;
+        for (label, warp) in [("hardware", false), ("warp", true)] {
+            let host = match device(warp) {
+                Ok(h) => h,
+                Err(e) => {
+                    eprintln!("no SM 6.6 {label} device ({e}); skipped");
+                    continue;
+                }
+            };
+            let mut opts1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+            let supports_wave32 = unsafe {
+                host.device
+                    .CheckFeatureSupport(
+                        D3D12_FEATURE_D3D12_OPTIONS1,
+                        std::ptr::from_mut(&mut opts1).cast(),
+                        std::mem::size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS1>() as u32,
+                    )
+                    .is_ok()
+            } && opts1.WaveLaneCountMin <= 32
+                && opts1.WaveLaneCountMax >= 32;
+            if !supports_wave32 {
+                continue;
+            }
+            let got_off = run(&host, &w32_off, &cases, None)
+                .unwrap_or_else(|e| panic!("{label} w32 pass-off: {e}"));
+            let got_on = run(&host, &w32_on, &cases, None)
+                .unwrap_or_else(|e| panic!("{label} w32 pass-on: {e}"));
+            eprintln!(
+                "masked_select w32 parity ({label}): dxil_validated={validated}/4, \
+                 shape_off={shape_w32_off:?}, shape_on={shape_w32_on:?}, \
+                 got_off={got_off:#x?}, got_on={got_on:#x?}"
+            );
+            for (i, &case) in cases.iter().enumerate() {
+                let off_tid = got_off[i] >> 24;
+                let on_tid = got_on[i] >> 24;
+                assert!(off_tid < 32 && on_tid < 32, "invalid first_tid: {off_tid}, {on_tid}");
+                assert_eq!(
+                    got_off[i] & 0x00FF_FFFF,
+                    expected_for(case, off_tid),
+                    "{label}: Wave32 pass-off mismatch for case {case:?} (first_tid={off_tid})"
+                );
+                assert_eq!(
+                    got_on[i] & 0x00FF_FFFF,
+                    expected_for(case, on_tid),
+                    "{label}: Wave32 pass-on mismatch for case {case:?} (first_tid={on_tid})"
+                );
+            }
+            ran += 1;
+        }
+        assert!(ran > 0, "no SM 6.6 wave32 device");
+    }
 }

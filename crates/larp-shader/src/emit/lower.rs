@@ -19904,3 +19904,88 @@ mod walked_tests {
         assert!(!walked.first(Value(1), &[(0, false)]));
     }
 }
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub(super) fn dxil_masked_select_shape(dxil: &[u8]) -> (usize, bool, bool) {
+    use std::collections::{HashMap, HashSet};
+    let mut ty_count = 0u64;
+    let mut void_ty: Option<u64> = None;
+    let mut func_ret_is_void: HashMap<u64, bool> = HashMap::new();
+    let mut const_base = 0u64;
+    let mut next_const_id = 0u64;
+    let mut in_consts = false;
+    let mut wave_sum_fn_id: Option<u64> = None;
+    let mut wave_first_fn_id: Option<u64> = None;
+    let mut in_func = false;
+    let mut inst_id = 0u64;
+    let mut select_ids = HashSet::new();
+    let mut wave_sum_uses_select = false;
+    let mut wave_first_uses_select = false;
+
+    int_image_load_tests::dxil_records(dxil, |blk, code, ops| match blk {
+        Some(17) => match code {
+            1 | 19 => {}
+            2 => {
+                void_ty = Some(ty_count);
+                ty_count += 1;
+            }
+            21 => {
+                func_ret_is_void.insert(ty_count, void_ty == ops.get(1).copied());
+                ty_count += 1;
+            }
+            _ => ty_count += 1,
+        },
+        Some(8) if matches!(code, 7 | 8) => const_base += 1,
+        Some(11) => {
+            if !in_consts {
+                in_consts = true;
+                next_const_id = const_base;
+            }
+            if code != 1 {
+                next_const_id += 1;
+            }
+        }
+        Some(14) if code == 1 && ops.len() > 1 => {
+            let name: String = ops[1..].iter().map(|&c| c as u8 as char).collect();
+            if name == "dx.op.waveActiveOp.i32" {
+                wave_sum_fn_id = Some(ops[0]);
+            } else if name == "dx.op.waveReadLaneFirst.i32" {
+                wave_first_fn_id = Some(ops[0]);
+            }
+        }
+        Some(12) => {
+            if !in_func {
+                in_func = true;
+                inst_id = if in_consts { next_const_id } else { const_base };
+            }
+            match code {
+                1 | 10 | 11 | 15 | 44 => {}
+                29 => {
+                    select_ids.insert(inst_id);
+                    inst_id += 1;
+                }
+                34 if ops.len() >= 4 => {
+                    let callee = inst_id.checked_sub(ops[3]);
+                    if ops.len() >= 6
+                        && let Some(arg_id) = inst_id.checked_sub(ops[5])
+                        && select_ids.contains(&arg_id)
+                    {
+                        if callee.is_some() && callee == wave_sum_fn_id {
+                            wave_sum_uses_select = true;
+                        } else if callee.is_some() && callee == wave_first_fn_id {
+                            wave_first_uses_select = true;
+                        }
+                    }
+                    if !func_ret_is_void.get(&ops[2]).copied().unwrap_or(false) {
+                        inst_id += 1;
+                    }
+                }
+                _ => inst_id += 1,
+            }
+        }
+        _ => {}
+    });
+
+    (select_ids.len(), wave_sum_uses_select, wave_first_uses_select)
+}

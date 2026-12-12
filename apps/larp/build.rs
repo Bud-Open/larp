@@ -10,7 +10,9 @@
 //! beside a source of the same name is copied beside the output. A source
 //! that uses `LARP_RT_COUNTS` (itself or through an include) is compiled
 //! once more with it defined, into `rt-counts/`: the diagnostic counters,
-//! which only a diagnostics build of the layer loads. A file that fails,
+//! which only a diagnostics build of the layer loads. The raster classifier's
+//! .wave.hlsl builds into raster-wave/ alongside the normal set, with the
+//! same two heap layouts and the same DXIL filename. A file that fails,
 //! is misnamed, or names no source, and a subdirectory under
 //! `shaders/replace`, fails the build.
 //!
@@ -290,6 +292,14 @@ fn replacements() -> Vec<String> {
         if !matches!(kind, "hlsl" | "views" | "interface") {
             continue;
         }
+        // The ordinary file stays usable with older layers and on hosts that
+        // don't select the wave-parameterized classifier.
+        let raster_wave = kind == "hlsl" && name == "b8f3f7979d6bbc50.compute.wave";
+        let (name, out) = if raster_wave {
+            ("b8f3f7979d6bbc50.compute", out.join("raster-wave"))
+        } else {
+            (name, out.clone())
+        };
         let Some(profile) = profile(name) else {
             failed.push(format!("{}: not named <16 hex digits>.<compute|pixel|vertex|mesh>.{kind}", path.display()));
             continue;
@@ -315,7 +325,9 @@ fn replacements() -> Vec<String> {
             }
             continue;
         }
-        built.push(format!("{name}.dxil"));
+        if !raster_wave {
+            built.push(format!("{name}.dxil"));
+        }
         let source = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         let uses_layout = source.lines().any(|line| {
             line.trim_start().starts_with("#include") && line.contains("view_heap_layout.hlsli")

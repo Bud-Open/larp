@@ -22,6 +22,10 @@ base file's binding declarations with the wide variant. If any installed replace
 wide variant, the layer uses the 1,000,000-slot heap for the whole run. When packaging a build, copy
 the entire `target/shader-replace/` tree, including the subdirectories and the binding declarations.
 
+The raster classifier also builds `b8f3f7979d6bbc50.compute.wave.hlsl` into `raster-wave/` for both
+layouts. It uses the base filename, not a second program hash. The normal file stays the fixed-wave
+replacement; `LARP_B8F3F797_REPLACE` selects the variant (see the environment variable reference).
+
 Both layouts keep the layer's fixed-size slot shift and stride arrays. Their bounds are independent of
 the descriptor heap layout.
 

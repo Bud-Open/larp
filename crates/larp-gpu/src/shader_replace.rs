@@ -173,6 +173,8 @@ struct File {
     /// Same program compiled with its diagnostic counters (`LARP_RT_COUNTS`,
     /// `rt-counts/`): read, and used in its place, by a diagnostics build only.
     counted: Option<Box<File>>,
+    /// The wave-parameterized raster classifier for this exact heap layout.
+    raster_wave: Option<Box<File>>,
 }
 
 /// The usable files of the folder, or why the folder was not read.
@@ -249,6 +251,8 @@ fn folder_identity(dir: &Path) -> [u8; 32] {
         "nvidia-od/heap-2097152",
         "rt-counts",
         "rt-counts/heap-2097152",
+        "raster-wave",
+        "raster-wave/heap-2097152",
     ] {
         let at = if sub.is_empty() { dir.to_path_buf() } else { dir.join(sub) };
         let Ok(entries) = std::fs::read_dir(&at) else {
@@ -659,6 +663,15 @@ fn attach_variants_with(
             .expect("loaded from the folder")
             .to_owned();
         file.wide = load_variant(&dir.join("heap-2097152").join(&fname), file, "wide", refused).map(Box::new);
+        if fname == "b8f3f7979d6bbc50.compute.dxil" {
+            let wave = dir.join("raster-wave");
+            file.raster_wave = load_variant(&wave.join(&fname), file, "raster wave", refused).map(Box::new);
+            if let Some(wide) = file.wide.as_deref_mut() {
+                wide.raster_wave =
+                    load_variant(&wave.join("heap-2097152").join(&fname), wide, "raster wave wide", refused)
+                        .map(Box::new);
+            }
+        }
         if let Some(mut od) = load_variant(&dir.join("nvidia-od").join(&fname), file, "-Od", refused) {
             od.wide = load_variant(
                 &dir.join("nvidia-od").join("heap-2097152").join(&fname),
@@ -922,6 +935,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         wide: None,
         od: None,
         counted: None,
+        raster_wave: None,
     };
     Ok(((hash, stage), file))
 }
@@ -1160,47 +1174,25 @@ fn nvidia_shadow_policy(
     NvidiaShadowPolicy::UseO3
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum B8f3f797ReplacePolicy {
-    Use,
-    SkipUnverifiedHost,
-    SkipByOverride,
-}
-
-/// Selects whether the `b8f3f7979d6bbc50` compute replacement is applied.
-/// - Default policy gates this replacement to discrete NVIDIA Wave32 hosts
-///   (`is_discrete_nvidia && host_uses_wave32`, including native Windows and
-///   Linux/Proton) so AMD Wave64, Intel, and other wave-size implementations
-///   fall back to the translator until hardware runtime checks pass. Note that
-///   runtime validation evidence so far is Linux (Proton / vkd3d-proton) on
-///   RTX 5090 only; native Windows and non-Blackwell NVIDIA GPUs have not yet
-///   been runtime-tested.
-/// - `LARP_B8F3F797_REPLACE`: `1`/`on`/`force`/`true` opts in on any host (for
-///   hardware validation on AMD Wave64 or other wave sizes);
-///   `0`/`off`/`skip`/`false` disables the replacement everywhere and falls back
-///   to the translator (not the previous `main` replacement).
-/// - Temporary gate: remove the host check and env override once hardware validation
-///   passes on AMD Wave64 and at least one additional wave-size implementation.
-fn b8f3f797_replace_policy(
-    hash: &str,
-    stage: &str,
-    env_override: Option<&str>,
-    is_discrete_nvidia: bool,
-    host_uses_wave32: bool,
-) -> B8f3f797ReplacePolicy {
-    if stage != "compute" || hash != "b8f3f7979d6bbc50" {
-        return B8f3f797ReplacePolicy::Use;
-    }
-    match env_override.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-        Some("1" | "on" | "force" | "true") => return B8f3f797ReplacePolicy::Use,
-        Some("0" | "off" | "skip" | "false") => return B8f3f797ReplacePolicy::SkipByOverride,
-        _ => {}
-    }
-    if is_discrete_nvidia && host_uses_wave32 {
-        B8f3f797ReplacePolicy::Use
-    } else {
-        B8f3f797ReplacePolicy::SkipUnverifiedHost
-    }
+/// Select after heap resolution. An older or incomplete package keeps its
+/// original classifier, never a file compiled for the other heap.
+fn raster_file<'a>(
+    plain: &'a File,
+    value: Option<&str>,
+    discrete_nvidia: bool,
+    wave32: bool,
+) -> Option<&'a File> {
+    let mode = larp_core::switch::word_in(
+        "LARP_B8F3F797_REPLACE",
+        value.map(std::ffi::OsStr::new),
+        &["auto", "1", "on", "force", "true", "0", "off", "skip", "false"],
+    );
+    let wave = match mode {
+        Some("0" | "off" | "skip" | "false") => return None,
+        Some("1" | "on" | "force" | "true") => true,
+        _ => discrete_nvidia && wave32,
+    };
+    Some(if wave { plain.raster_wave.as_deref().unwrap_or(plain) } else { plain })
 }
 
 /// Reads NVIDIA driver/Blackwell metadata only if the host D3D12 device is
@@ -1296,26 +1288,9 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
             }
         }
     } else if stage == "compute" && hash == "b8f3f7979d6bbc50" {
-        let env_b8 = std::env::var("LARP_B8F3F797_REPLACE").ok();
-        let discrete_nv =
-            crate::host::initialized(crate::host::host_cell()).is_some_and(|h| h.is_discrete_nvidia());
-        let wave32 = larp_shader::emit::host_uses_wave32();
-        match b8f3f797_replace_policy(hash, stage, env_b8.as_deref(), discrete_nv, wave32) {
-            B8f3f797ReplacePolicy::Use => o3_variant?,
-            B8f3f797ReplacePolicy::SkipByOverride => {
-                tracing::info!(hash, "shader replacement skipped (LARP_B8F3F797_REPLACE=0)");
-                return None;
-            }
-            B8f3f797ReplacePolicy::SkipUnverifiedHost => {
-                tracing::info!(
-                    hash,
-                    discrete_nv,
-                    wave32,
-                    "shader replacement skipped on unverified host wave/vendor (set LARP_B8F3F797_REPLACE=1 to opt in for validation)"
-                );
-                return None;
-            }
-        }
+        let discrete = crate::host::initialized(crate::host::host_cell()).is_some_and(|h| h.is_discrete_nvidia());
+        let value = std::env::var("LARP_B8F3F797_REPLACE").ok();
+        raster_file(o3_variant?, value.as_deref(), discrete, larp_shader::emit::host_uses_wave32())?
     } else {
         o3_variant?
     };
@@ -1582,7 +1557,6 @@ pub(crate) fn report() {
 #[cfg(test)]
 mod tests {
     use super::{File, NvidiaShadowPolicy, attach_variants_with, nvidia_shadow_policy, o3_for_heap};
-    use super::{B8f3f797ReplacePolicy, b8f3f797_replace_policy};
 
     use std::collections::{HashMap, HashSet};
     use std::path::{Path, PathBuf};
@@ -1600,6 +1574,7 @@ mod tests {
             wide: None,
             od: None,
             counted: None,
+            raster_wave: None,
         }
     }
 
@@ -1609,10 +1584,15 @@ mod tests {
     /// `present` (paths relative to the folder). Returns the file with its
     /// variants and every path the attach tried to read.
     fn attached(diagnostics: bool, present: &[&str]) -> (File, Vec<PathBuf>) {
+        attached_for(NAME, diagnostics, present)
+    }
+
+    fn attached_for(name: &str, diagnostics: bool, present: &[&str]) -> (File, Vec<PathBuf>) {
         let dir = Path::new("shader-replace");
         let present: HashSet<PathBuf> = present.iter().map(|p| dir.join(p)).collect();
         let mut files = HashMap::new();
-        files.insert(("191ecaed66eea3b1".to_owned(), "compute"), plain_file(dir.join(NAME)));
+        let (hash, stage, _) = super::key(name, ".dxil").unwrap();
+        files.insert((hash, stage), plain_file(dir.join(name)));
         let mut read = Vec::new();
         attach_variants_with(dir, &mut files, &mut 0, diagnostics, |path, _base, _label, _refused| {
             read.push(path.to_owned());
@@ -1817,28 +1797,47 @@ mod tests {
     }
 
     #[test]
-    fn b8f3f797_replace_policy_gates_to_verified_wave32_nvidia_by_default() {
-        const H: &str = "b8f3f7979d6bbc50";
-        // Default: enabled only on verified Wave32 discrete NVIDIA hosts.
-        assert_eq!(b8f3f797_replace_policy(H, "compute", None, true, true), B8f3f797ReplacePolicy::Use);
-        assert_eq!(b8f3f797_replace_policy(H, "compute", None, false, false), B8f3f797ReplacePolicy::SkipUnverifiedHost);
-        assert_eq!(b8f3f797_replace_policy(H, "compute", None, false, true), B8f3f797ReplacePolicy::SkipUnverifiedHost);
-        assert_eq!(b8f3f797_replace_policy(H, "compute", None, true, false), B8f3f797ReplacePolicy::SkipUnverifiedHost);
-
-        // Explicit opt-in for AMD Wave64 / other wave-size validation runs.
-        for on in ["1", "on", "ON", "force", " true ", " 1 "] {
-            assert_eq!(b8f3f797_replace_policy(H, "compute", Some(on), false, false), B8f3f797ReplacePolicy::Use);
-            assert_eq!(b8f3f797_replace_policy(H, "compute", Some(on), false, true), B8f3f797ReplacePolicy::Use);
+    fn raster_keeps_the_installed_replacement_on_other_hosts() {
+        let plain = plain_file(PathBuf::from("b8f3f7979d6bbc50.compute.dxil"));
+        for (nvidia, wave32) in [(false, false), (false, true), (true, false)] {
+            assert!(same(super::raster_file(&plain, None, nvidia, wave32), &plain));
         }
+        assert!(super::raster_file(&plain, Some("0"), true, true).is_none());
+    }
 
-        // Explicit opt-out on verified NVIDIA Wave32 hosts (for A/B testing).
-        for off in ["0", "off", "OFF", "skip", " false ", " 0 "] {
-            assert_eq!(b8f3f797_replace_policy(H, "compute", Some(off), true, true), B8f3f797ReplacePolicy::SkipByOverride);
+    #[test]
+    fn raster_wave_is_optional_and_never_crosses_heaps() {
+        const NAME: &str = "b8f3f7979d6bbc50.compute.dxil";
+        const WIDE: &str = "heap-2097152/b8f3f7979d6bbc50.compute.dxil";
+        const WAVE: &str = "raster-wave/b8f3f7979d6bbc50.compute.dxil";
+        const WAVE_WIDE: &str = "raster-wave/heap-2097152/b8f3f7979d6bbc50.compute.dxil";
+        for diagnostics in [false, true] {
+            for (small, large) in [(true, false), (false, true), (true, true), (false, false)] {
+                let mut present = vec![WIDE];
+                if small {
+                    present.push(WAVE);
+                }
+                if large {
+                    present.push(WAVE_WIDE);
+                }
+                let (base, _) = attached_for(NAME, diagnostics, &present);
+                for (wide, expected) in [(false, if small { WAVE } else { NAME }), (true, if large { WAVE_WIDE } else { WIDE })] {
+                    let plain = o3_for_heap(wide, "b8f3f7979d6bbc50", "compute", &base).unwrap();
+                    let pick = |mode, nv, w32| super::raster_file(plain, mode, nv, w32);
+                    let path = Path::new("shader-replace").join(expected);
+                    assert_eq!(pick(None, true, true).unwrap().path, path);
+                    for mode in ["1", "ON", "force", " true "] {
+                        assert_eq!(pick(Some(mode), false, false).unwrap().path, path);
+                    }
+                    for mode in ["0", "OFF", "skip", " false "] {
+                        assert!(pick(Some(mode), true, true).is_none());
+                    }
+                    assert!(same(pick(None, false, true), plain));
+                    assert!(same(pick(Some("auto"), false, false), plain));
+                    assert!(same(pick(None, true, false), plain));
+                }
+            }
         }
-
-        // Non-matching shaders and stages are unaffected.
-        assert_eq!(b8f3f797_replace_policy("07c93bfb77fecebb", "compute", None, false, false), B8f3f797ReplacePolicy::Use);
-        assert_eq!(b8f3f797_replace_policy(H, "pixel", None, false, false), B8f3f797ReplacePolicy::Use);
     }
 
     #[test]

@@ -418,6 +418,12 @@ fn first_tried(listed: &[Option<DXGI_ADAPTER_DESC1>]) -> Option<usize> {
     })
 }
 
+/// Matches Streamline's per-present `setDynamicMFGParams failed` log line on
+/// Wine/dxvk-nvapi, which lacks `NvAPI_D3D_SetReflexSync`.
+fn is_wine_rsync_mfg_noise(text: &str) -> bool {
+    text.contains("setDynamicMFGParams failed")
+}
+
 unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
     if message.is_null() {
         return;
@@ -427,6 +433,16 @@ unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
     let text = text.trim_end();
     // (Every plugin in the folder that was not asked for says so.)
     if text.contains("since it is was not requested by the host") {
+        return;
+    }
+    if is_wine_rsync_mfg_noise(text) && crate::host::on_wine() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::warn!(
+                target: "streamline",
+                "{text} (suppressed on subsequent presents: Wine/dxvk-nvapi lacks NvAPI_D3D_SetReflexSync)"
+            );
+        });
         return;
     }
     static SAID: AtomicU64 = AtomicU64::new(0);
@@ -837,6 +853,41 @@ static TAGGED: AtomicU64 = AtomicU64::new(0);
 static UNTAGGED: AtomicU64 = AtomicU64::new(0);
 static SHOWN: AtomicU64 = AtomicU64::new(0);
 static PRESENTS: AtomicU64 = AtomicU64::new(0);
+/// Presents in a row with frame generation on at which DLSS-G said it showed
+/// no generated frame ([`quiet_step`]).
+static QUIET: AtomicU32 = AtomicU32::new(0);
+
+/// So many presents in a row with frame generation on and no generated frame
+/// shown: the generator did not start (about ten seconds of play; DLSS-G
+/// shows generated frames from its first presents on).
+const QUIET_PRESENTS: u32 = 600;
+
+/// The count of presents in a row without a generated frame after one more
+/// at which `shown` frames were shown for the title's one, and whether this
+/// present is the one at which it is said ([`QUIET_PRESENTS`], once until a
+/// generated frame is shown again).
+fn quiet_step(quiet: u32, shown: u32) -> (u32, bool) {
+    if shown > 1 {
+        return (0, false);
+    }
+    let quiet = quiet.saturating_add(1);
+    (quiet, quiet == QUIET_PRESENTS)
+}
+
+/// Frame generation is on through Streamline, yet no generated frame has
+/// been shown for [`QUIET_PRESENTS`] presents: whatever answers for DLSS-G
+/// accepted the options and generates nothing. That is what MFG Unlocker
+/// does on RTX 20/30 when its own start fails ("DLSS frame generation could
+/// not start on this GPU", #4478): Streamline says supported, the options
+/// are taken, and every present shows the title's frame alone. Never said
+/// with OptiScaler beside `larp.exe`: the frames are then its generator's,
+/// and DLSS-G's count of them is not its account.
+fn refused(quiet: u32, optiscaler: bool) -> bool {
+    quiet >= QUIET_PRESENTS && !optiscaler
+}
+
+/// What to do about [`refused`], for the log and the menu's status.
+const REFUSED_ADVICE: &str = "with MFG Unlocker on an RTX 20/30 card add OptiScaler (FGInput=dlssg, FGOutput=xefg), or set the frame generator to FSR and remove the unlocker: docs/frame-generation.md";
 
 /// Where the picture is in a back buffer of `size`: the part `bars` (the
 /// window's aspect viewport) covers, or all of it where there are no bars.
@@ -943,14 +994,22 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     if tagged { &TAGGED } else { &UNTAGGED }.fetch_add(1, Relaxed);
     if let Some(f) = inputs {
         state.kept.push(f.keep);
-        if state.kept.len() > 4 {
-            state.kept.remove(0);
+        let keep_limit = kept_limit(buffers());
+        while state.kept.len() > keep_limit {
+            let old = state.kept.remove(0);
+            crate::host::retire(old);
         }
     }
     switch(functions, state, tagged, wanted, size);
     if tagged && state.on {
         state.previous_sizes = sizes;
     }
+}
+
+/// Keeps enough prior tagged input textures alive to cover the proxy
+/// swapchain depth plus two frames in flight.
+fn kept_limit(swapchain_buffers: u32) -> usize {
+    (swapchain_buffers as usize).saturating_add(2)
 }
 
 fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size: [u32; 2]) {
@@ -1014,6 +1073,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
         }
         if !on {
             FG_PER.store(1, Relaxed);
+            QUIET.store(0, Relaxed);
         }
         return;
     }
@@ -1053,14 +1113,33 @@ unsafe extern "C" fn present_error(error: *const i32) {
     once!(warn, hresult = format_args!("{:#x}", code as u32), "Streamline: DLSS Frame Generation: a present failed");
 }
 
+fn extra_generated(num_frames_actually_presented: u32) -> u32 {
+    num_frames_actually_presented.saturating_sub(1)
+}
+
+fn apply_after_present_state(fg_per: &AtomicU32, presented: Option<u32>) -> u32 {
+    let value = presented.map_or(1, |n| n.max(1));
+    fg_per.store(value, Relaxed);
+    extra_generated(value)
+}
+
+fn shown_per_frame_from(is_live: bool, fg_per: &AtomicU32) -> u32 {
+    if is_live { fg_per.load(Relaxed).max(1) } else { 1 }
+}
+
 /// After the present: what DLSS-G says it showed.
 pub(crate) fn after_present() {
     if !live() {
+        apply_after_present_state(&FG_PER, None);
         return;
     }
-    let Some(get_state) = FUNCTIONS.get().and_then(|f| f.dlssg_get_state) else { return };
+    let Some(get_state) = FUNCTIONS.get().and_then(|f| f.dlssg_get_state) else {
+        apply_after_present_state(&FG_PER, None);
+        return;
+    };
     let on = STATE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.on);
     if !on {
+        apply_after_present_state(&FG_PER, None);
         return;
     }
     let mut state = abi::DlssgState::default();
@@ -1068,10 +1147,21 @@ pub(crate) fn after_present() {
     // SAFETY: a structure to fill, no options.
     let code = unsafe { get_state(&viewport, &mut state, std::ptr::null()) };
     if code != 0 {
+        apply_after_present_state(&FG_PER, None);
         return;
     }
-    FG_PER.store(state.num_frames_actually_presented.max(1), Relaxed);
+    let extra = apply_after_present_state(&FG_PER, Some(state.num_frames_actually_presented));
+    let (quiet, say) = quiet_step(QUIET.load(Relaxed), state.num_frames_actually_presented);
+    QUIET.store(quiet, Relaxed);
+    if say && refused(quiet, crate::mfg::optiscaler().is_some()) {
+        tracing::warn!(
+            presents = quiet,
+            external_unlocker = crate::mfg::external_loaded(),
+            "Streamline: DLSS Frame Generation is on, but no generated frame was shown: the generator did not start; {REFUSED_ADVICE}"
+        );
+    }
     SHOWN.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
+    crate::overlay::perf::presented_more(u64::from(extra));
     let before = FG_STATUS.swap(state.status, Relaxed);
     if state.status != before {
         tracing::warn!(
@@ -1098,13 +1188,14 @@ pub(crate) fn resizing() {
         s.generated = 0;
         s.previous_sizes = None;
         FG_PER.store(1, Relaxed);
+        QUIET.store(0, Relaxed);
     }
 }
 
 /// Frames shown for each of the title's, as DLSS-G last said (1: none
 /// generated).
 pub fn shown_per_frame() -> u32 {
-    if live() { FG_PER.load(Relaxed) } else { 1 }
+    shown_per_frame_from(live(), &FG_PER)
 }
 
 /// For the layer's menu: what Streamline does, or why it does not.
@@ -1120,6 +1211,10 @@ pub(crate) fn status() -> Option<String> {
     }
     let state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let mut said = match state.as_ref() {
+        Some(s) if s.on && refused(QUIET.load(Relaxed), crate::mfg::optiscaler().is_some()) => format!(
+            "DLSS-G through Streamline: {}x asked, but no generated frame is shown (the generator did not start: {REFUSED_ADVICE}).",
+            s.generated + 1
+        ),
         Some(s) if s.on => format!("DLSS-G through Streamline: {}x (shown {}x).", s.generated + 1, FG_PER.load(Relaxed)),
         _ => "DLSS-G through Streamline: off (on at the next frame with the upscaler's inputs).".to_owned(),
     };
@@ -1188,6 +1283,29 @@ mod tests {
         }
     }
 
+    /// #4478: MFG Unlocker's own start failed on an RTX 3070; Streamline
+    /// took the options and every present showed the title's frame alone.
+    #[test]
+    fn a_generator_that_never_shows_a_frame_is_said_once_and_not_with_optiscaler() {
+        let mut quiet = 0;
+        let mut said = 0;
+        for _ in 0..QUIET_PRESENTS * 3 {
+            let (next, say) = quiet_step(quiet, 1);
+            quiet = next;
+            said += u32::from(say);
+        }
+        assert_eq!(said, 1, "said once");
+        assert!(refused(quiet, false));
+        assert!(!refused(quiet, true), "OptiScaler's frames are not in DLSS-G's count");
+        assert!(!refused(QUIET_PRESENTS - 1, false));
+        // DLSS-G says 0 before its first present: counted like 1.
+        assert_eq!(quiet_step(5, 0), (6, false));
+        // A generated frame shown starts the count anew, and it is said again later.
+        assert_eq!(quiet_step(quiet, 3), (0, false));
+        assert_eq!(quiet_step(QUIET_PRESENTS - 1, 1), (QUIET_PRESENTS, true));
+        assert_eq!(quiet_step(u32::MAX, 1), (u32::MAX, false));
+    }
+
     #[test]
     fn plugin_search_paths_includes_distinct_dlss_folder_second() {
         let sl = Path::new(r"C:\Larp\bin\streamline");
@@ -1204,5 +1322,51 @@ mod tests {
         let sl_variant = Path::new(r"c:/larp/bin/streamline/");
         assert_eq!(plugin_search_paths(sl, Some(sl_variant)).len(), 1);
         assert_eq!(plugin_search_paths(sl, None).len(), 1);
+    }
+
+    #[test]
+    fn extra_generated_counts_only_frames_beyond_title_present() {
+        assert_eq!(extra_generated(0), 0);
+        assert_eq!(extra_generated(1), 0);
+        assert_eq!(extra_generated(2), 1);
+        assert_eq!(extra_generated(3), 2);
+        assert_eq!(extra_generated(4), 3);
+        assert_eq!(shown_per_frame(), 1);
+    }
+
+    #[test]
+    fn shown_per_frame_resets_after_failed_after_present_query() {
+        let fg_per = AtomicU32::new(1);
+        assert_eq!(shown_per_frame_from(true, &fg_per), 1);
+
+        assert_eq!(apply_after_present_state(&fg_per, Some(3)), 2);
+        assert_eq!(fg_per.load(Relaxed), 3);
+        assert_eq!(shown_per_frame_from(true, &fg_per), 3);
+        assert_eq!(shown_per_frame_from(false, &fg_per), 1);
+
+        assert_eq!(apply_after_present_state(&fg_per, None), 0);
+        assert_eq!(fg_per.load(Relaxed), 1);
+        assert_eq!(shown_per_frame_from(true, &fg_per), 1);
+    }
+
+    #[test]
+    fn kept_limit_scales_with_swapchain_buffers_and_saturates() {
+        assert_eq!(kept_limit(0), 2);
+        assert_eq!(kept_limit(2), 4);
+        assert_eq!(kept_limit(4), 6);
+        assert_eq!(kept_limit(u32::MAX), (u32::MAX as usize).saturating_add(2));
+    }
+
+    #[test]
+    fn suppresses_only_wine_rsync_dynamic_mfg_noise() {
+        assert!(is_wine_rsync_mfg_noise(
+            "[20-14-47][streamline][error][tid:612][3s:687ms:391us]rsync.cpp:660[setDynamicMFGParams] RSYNC: setDynamicMFGParams failed with status 1"
+        ));
+        assert!(!is_wine_rsync_mfg_noise(
+            "generic.cpp:1408[setReflexSyncFG] NvAPI_D3D_SetReflexSync(...) failed error -3"
+        ));
+        assert!(!is_wine_rsync_mfg_noise(
+            "sl.dlss_g: DLSS Frame Generation present failed"
+        ));
     }
 }

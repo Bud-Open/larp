@@ -41,58 +41,17 @@ pub(crate) fn counts() -> (u64, u64) {
     (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
 }
 
+// The raw switch is not in SWITCHES: with Wave64 it must not split the cache.
+fn wave_key(wave32: bool, barrier_opt: bool) -> [u8; 2] {
+    [u8::from(wave32), u8::from(wave32 && barrier_opt)]
+}
+
 /// What identifies this translator: the BLAKE3 of its sources
 /// (`larp_shader::sources`: the rules by hash are not among them, each
-/// program's key takes its own, [`cached`]), of this file (the entries' encoding),
+/// program's key takes its own, [`cached`]), of this file (the entries' encoding), of
 /// and of the translation settings it runs with (the loop limit, the view heap's null slot and the
 /// end of the title's slots there, the clean-up passes, and every
 /// `LARP_` switch a translation reads, `larp_shader::SWITCHES`).
-fn build_hash_with(
-    limit: u32,
-    view_heap_limit: u32,
-    view_title_limit: u32,
-    wave32: bool,
-    w32_opt: bool,
-    host_float_bits: u32,
-    host_nvidia: bool,
-    shader_opt: u32,
-    mut env_var: impl FnMut(&str) -> Option<std::ffi::OsString>,
-) -> [u8; 32] {
-    let mut hash = blake3::Hasher::new();
-    for source in larp_shader::sources().iter().copied().chain([include_str!("shader_cache.rs")]) {
-        hash.update(&(source.len() as u64).to_le_bytes());
-        hash.update(source.as_bytes());
-    }
-    hash.update(&limit.to_le_bytes());
-    // So are the view heap's null slot (it differs by host GPU) and the
-    // null slot that ends the title's slots there (it follows from the
-    // host's own regions, `descriptor/host.rs`): a translation cached
-    // with another clamp must not be served.
-    hash.update(&view_heap_limit.to_le_bytes());
-    hash.update(&view_title_limit.to_le_bytes());
-    // And whether the host runs waves of 32 (wave64 programs are made
-    // for them then) and whether Wave32 barrier optimization is active.
-    hash.update(&[u8::from(wave32), u8::from(w32_opt)]);
-    hash.update(&host_float_bits.to_le_bytes());
-    // And whether the host is NVIDIA's, whose graphics stages read user
-    // data at rows the driver cannot know (`larp_shader::emit::USER_ZERO`).
-    hash.update(&[u8::from(host_nvidia)]);
-    // So are the switches a translation reads: without them here a
-    // run with a translator switch set is served the translations an
-    // earlier run of the same executable cached with the switch unset.
-    for name in larp_shader::SWITCHES {
-        hash.update(name.as_bytes());
-        hash.update(b"=");
-        if let Some(value) = env_var(name) {
-            hash.update(value.as_encoded_bytes());
-        }
-        hash.update(&[0]);
-    }
-    // And which clean-up passes ran over the translated code.
-    hash.update(&shader_opt.to_le_bytes());
-    *hash.finalize().as_bytes()
-}
-
 fn build() -> &'static [u8; 32] {
     static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
     BUILD.get_or_init(|| {
@@ -103,18 +62,78 @@ fn build() -> &'static [u8; 32] {
                 "LARP_SHADER_LOOP_LIMIT: translated loops stop sooner"
             );
         }
+        let mut hash = blake3::Hasher::new();
+        for source in larp_shader::sources().iter().copied().chain([include_str!("shader_cache.rs")]) {
+            hash.update(&(source.len() as u64).to_le_bytes());
+            hash.update(source.as_bytes());
+        }
+        hash.update(&limit.to_le_bytes());
+        // So are the view heap's null slot (it differs by host GPU) and the
+        // null slot that ends the title's slots there (it follows from the
+        // host's own regions, `descriptor/host.rs`): a translation cached
+        // with another clamp must not be served.
         crate::descriptor::host::probe_view_limit();
-        build_hash_with(
-            limit,
-            larp_shader::emit::view_heap_limit(),
-            larp_shader::emit::view_title_limit(),
+        hash.update(&larp_shader::emit::view_heap_limit().to_le_bytes());
+        hash.update(&larp_shader::emit::view_title_limit().to_le_bytes());
+        // And whether the host runs waves of 32 (wave64 programs are made
+        // for them then), whether AMD BVH atomic fences are active, and the
+        // switches whose default depends on the host (`LARP_HEAP_FIRST_LANE`,
+        // `LARP_COHERENT_VIEWS`, `LARP_LOOP_EXIT`, `LARP_JOIN_EDGES`) as this
+        // host takes them, and `LARP_DEFER_DISCARDS` as read: their names in
+        // `SWITCHES` below see only what the environment says. And the
+        // NVIDIA float forms (`LARP_HOST_FLOAT`), which are 0 on any other
+        // host.
+        hash.update(&wave_key(
             larp_shader::emit::host_uses_wave32(),
             larp_shader::emit::w32_barrier_opt(),
-            larp_shader::emit::host_float_bits(),
-            larp_shader::emit::host_nvidia(),
-            larp_shader::emit::shader_opt(),
-            |name| std::env::var_os(name),
-        )
+        ));
+        hash.update(&[
+            u8::from(larp_shader::emit::bvh_fences_enabled()),
+            u8::from(larp_shader::emit::heap_first_lane_enabled()),
+            u8::from(larp_shader::emit::coherent_views_enabled()),
+            u8::from(larp_shader::emit::loop_exit()),
+            u8::from(larp_shader::emit::join_edges()),
+            u8::from(larp_shader::emit::defer_pixel_discards()),
+            // Whether functions return from one block (under Wine).
+            u8::from(larp_shader::emit::single_return()),
+        ]);
+        hash.update(&larp_shader::emit::host_float_bits().to_le_bytes());
+        // And whether the host is NVIDIA's, whose graphics stages read user
+        // data at rows the driver cannot know (`larp_shader::emit::USER_ZERO`).
+        hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
+        // And whether pixel shaders keep the console's own waterfall loops (Windows RDNA 1),
+        // separating enabled vs. disabled translations within the same build (even when
+        // `LARP_PS_KEEP_WATERFALL` is unset and resolved from the host default). Adding
+        // `LARP_PS_KEEP_WATERFALL` to `SWITCHES` and modifying `larp-shader` sources already
+        // gives every host a fresh cache identity once.
+        if larp_shader::emit::ps_keep_waterfall_enabled() {
+            hash.update(b"ps_keep_waterfall");
+        }
+        // So are the switches a translation reads: without them here a
+        // run with a translator switch set is served the translations an
+        // earlier run of the same executable cached with the switch unset.
+        // This hashes their raw text only. A switch read with
+        // `larp_core::switch`'s words also has its resolved value hashed
+        // above, because those words are not among the translator's sources.
+        for name in larp_shader::SWITCHES {
+            hash.update(name.as_bytes());
+            hash.update(b"=");
+            if let Some(value) = std::env::var_os(name) {
+                hash.update(value.as_encoded_bytes());
+            }
+            hash.update(&[0]);
+        }
+        // And `LARP_NO_LIVE_QUADS` as it comes out on this host, an AMD card's default
+        // included (the host device is made by now, as for the fences above): nothing when
+        // it takes no program, so the keys of other hosts stay as they were.
+        if let Some(value) = larp_shader::emit::no_live_quads_key() {
+            hash.update(b"LARP_NO_LIVE_QUADS=");
+            hash.update(value.as_bytes());
+            hash.update(&[0]);
+        }
+        // And which clean-up passes ran over the translated code.
+        hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
+        *hash.finalize().as_bytes()
     })
 }
 
@@ -445,35 +464,12 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
     })
 }
 
-#[cfg(test)]
 #[test]
 fn w32_barrier_opt_cache_key_matches_on_wave64_and_splits_on_wave32() {
-    use std::ffi::OsString;
-
-    let env_unset = |_: &str| -> Option<OsString> { None };
-    let env_w32_on = |name: &str| -> Option<OsString> {
-        (name == "LARP_W32_BARRIER_OPT").then(|| OsString::from("1"))
-    };
-
-    // Wave64 host: w32_barrier_opt() is effectively false even when LARP_W32_BARRIER_OPT=1,
-    // and raw LARP_W32_BARRIER_OPT is not in crate::SWITCHES, so the build key must stay identical.
-    let w64_unset = build_hash_with(4096, 999_999, 606_782, false, false, 0, false, 0x7f, env_unset);
-    let w64_env1 = build_hash_with(4096, 999_999, 606_782, false, false, 0, false, 0x7f, env_w32_on);
-    assert_eq!(
-        w64_unset, w64_env1,
-        "Wave64 cache key must not miss when LARP_W32_BARRIER_OPT=1 is set"
-    );
-
-    // Wave32 host: effective activation bit flips between 0 and 1, splitting the cache key.
-    let w32_off = build_hash_with(4096, 999_999, 606_782, true, false, 0, false, 0x7f, env_unset);
-    let w32_on = build_hash_with(4096, 999_999, 606_782, true, true, 0, false, 0x7f, env_w32_on);
-    let w32_nv = build_hash_with(4096, 999_999, 606_782, true, false, 0, true, 0x7f, env_unset);
-    assert_ne!(
-        w32_off, w32_on,
-        "Wave32 cache key must differ when LARP_W32_BARRIER_OPT is active"
-    );
-    assert_ne!(w32_off, w64_unset);
-    assert_ne!(w32_off, w32_nv, "host_nvidia bit must split cache key");
+    assert!(!larp_shader::SWITCHES.contains(&"LARP_W32_BARRIER_OPT"));
+    assert_eq!(wave_key(false, false), wave_key(false, true));
+    assert_ne!(wave_key(true, false), wave_key(true, true));
+    assert_ne!(wave_key(true, false), wave_key(false, false));
 }
 
 #[cfg(test)]

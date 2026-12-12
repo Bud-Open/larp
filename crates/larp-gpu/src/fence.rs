@@ -142,11 +142,17 @@ fn with_signal_guard<R>(fence: &Fence, f: impl FnOnce() -> R) -> Option<R> {
     SIGNAL_SLOT
         .try_with(|handle| {
             let slot: &ThreadSlot = &handle.0;
+            // Without a thread handle no rewind can tell a suspended thread
+            // from an exited one. Use the existing locked fallback instead.
+            if slot.thread_handle == 0 {
+                return None;
+            }
             let prev = slot.active_fence.swap(fence_addr, Ordering::SeqCst);
             let _reset = Reset { slot, prev };
-            f()
+            Some(f())
         })
         .ok()
+        .flatten()
 }
 
 /// Panic-safe guard advancing `Fence::rewind_seq` from odd back to even before
@@ -169,6 +175,12 @@ impl Drop for RewindClearGuard<'_> {
 #[cold]
 #[inline(never)]
 fn drain_active_signals_with_timeout(fence: &Fence, timeout: Duration) -> bool {
+    // One budget for the entire snapshot, not one timeout per thread.
+    let start = Instant::now();
+    drain_active_signals_until(fence, timeout, || start.elapsed())
+}
+
+fn drain_active_signals_until(fence: &Fence, timeout: Duration, mut elapsed: impl FnMut() -> Duration) -> bool {
     let fence_addr = std::ptr::from_ref(fence) as usize;
     let slots: Vec<Arc<ThreadSlot>> = {
         let guard = SIGNAL_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
@@ -178,7 +190,6 @@ fn drain_active_signals_with_timeout(fence: &Fence, timeout: Duration) -> bool {
     let mut drained = true;
     for slot in &slots {
         let mut spins = 0u32;
-        let mut wait_started: Option<Instant> = None;
         while slot.active_fence.load(Ordering::SeqCst) == fence_addr {
             #[cfg(test)]
             test_hooks::on_rewind_drain_wait();
@@ -198,8 +209,7 @@ fn drain_active_signals_with_timeout(fence: &Fence, timeout: Duration) -> bool {
                 tracing::warn!(fence_addr, "fence: rewind drain skipped terminated thread slot");
                 break;
             }
-            let started = *wait_started.get_or_insert_with(Instant::now);
-            if started.elapsed() >= timeout {
+            if elapsed() >= timeout {
                 drained = false;
                 tracing::warn!(
                     fence_addr,
@@ -512,14 +522,19 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
     crate::copystat::fence_asked(event as usize);
     S_OK
 }
-/// Moves the fence to `value` and sets the events that waited for it.
 /// Sets the fence to `value` and wakes all reached waiters.
 ///
 /// Returns `false` if a rewind (`value < prev`) could not drain an unverified/live
 /// concurrent signal slot within `REWIND_DRAIN_TIMEOUT`; in that fail-closed case
 /// `Fence::value` is left unchanged and no reached/post-signal hooks run.
+#[must_use = "a timed-out rewind has not been delivered"]
 pub(crate) fn set(this: This, value: u64) -> bool {
-    set_with_rewind_timeout(this, value, REWIND_DRAIN_TIMEOUT)
+    let delivered = set_with_rewind_timeout(this, value, REWIND_DRAIN_TIMEOUT);
+    #[cfg(test)]
+    if !delivered {
+        test_hooks::timed_out();
+    }
+    delivered
 }
 
 fn set_with_rewind_timeout(this: This, value: u64, rewind_timeout: Duration) -> bool {
@@ -653,12 +668,21 @@ mod test_hooks {
     use std::thread::LocalKey;
 
     type Hook = Box<dyn FnMut()>;
+
+    pub(super) fn after_timeout(f: impl FnMut() + 'static) -> ScopedHook {
+        install(&AFTER_TIMEOUT, f)
+    }
+
+    pub(super) fn timed_out() {
+        fire(&AFTER_TIMEOUT);
+    }
     type U64Hook = Box<dyn FnMut(u64)>;
 
     static WAKE_WATCHER_COUNT: AtomicUsize = AtomicUsize::new(0);
     static WAKE_WATCHERS: Mutex<Vec<(usize, Arc<AtomicUsize>)>> = Mutex::new(Vec::new());
 
     thread_local! {
+        static AFTER_TIMEOUT: RefCell<Option<Hook>> = const { RefCell::new(None) };
         static AFTER_FAST_LOAD: RefCell<Option<Hook>> = const { RefCell::new(None) };
         static BEFORE_FAST_SET_EVENT: RefCell<Option<Hook>> = const { RefCell::new(None) };
         static BEFORE_SLOW_WAITERS_LOCK: RefCell<Option<Hook>> = const { RefCell::new(None) };
@@ -800,6 +824,31 @@ mod test_hooks {
     pub(super) fn on_signal_release_held() {
         fire(&ON_SIGNAL_RELEASE_HELD);
     }
+}
+
+/// Own the creation reference for a queue or relay test.
+#[cfg(test)]
+pub(crate) fn test_fence(initial: u64) -> FenceRef {
+    let mut out = std::ptr::null();
+    assert_eq!(create(std::ptr::null(), initial, 0, &FENCE_IIDS[0], &mut out), S_OK);
+    FenceRef(out as usize)
+}
+
+/// A synthetic live pin, unregistered on drop even if an assertion unwinds.
+#[cfg(test)]
+pub(crate) fn pin_for_test(this: This) -> impl Drop {
+    let slot = ThreadSlotHandle::new();
+    slot.0.active_fence.store(this as usize, Ordering::SeqCst);
+    slot
+}
+
+/// Release the synthetic pin only after the first delivery actually failed.
+#[cfg(test)]
+pub(crate) fn pin_until_timeout_for_test(this: This) -> impl Drop {
+    let mut pin = Some(pin_for_test(this));
+    test_hooks::after_timeout(move || {
+        assert!(pin.take().is_some(), "delivery timed out again after unpinning");
+    })
 }
 
 #[cfg(test)]
@@ -948,11 +997,11 @@ mod tests {
         f.wait_until_blocked(1);
 
         // Intermediate value below target must not unblock the waiter.
-        set(f.ptr(), 3);
+        assert!(set(f.ptr(), 3));
         Waiter::short_while();
         waiter.assert_blocked();
 
-        set(f.ptr(), 5);
+        assert!(set(f.ptr(), 5));
         waiter.assert_returns_ok();
     }
 
@@ -964,13 +1013,13 @@ mod tests {
         let w5b = Waiter::spawn(&f, 5);
         f.wait_until_blocked(3);
 
-        set(f.ptr(), 3);
+        assert!(set(f.ptr(), 3));
         w3.assert_returns_ok();
         Waiter::short_while();
         w5a.assert_blocked();
         w5b.assert_blocked();
 
-        set(f.ptr(), 5);
+        assert!(set(f.ptr(), 5));
         w5a.assert_returns_ok();
         w5b.assert_returns_ok();
     }
@@ -986,7 +1035,7 @@ mod tests {
         let ptr = f.ptr();
         let hr = fence(ptr).wait_null_event_with(7, || {
             settle_calls.fetch_add(1, Ordering::Relaxed);
-            set(ptr, 7);
+            assert!(set(ptr, 7));
         });
         assert_eq!(hr, S_OK);
         assert_eq!(settle_calls.load(Ordering::Relaxed), 1);
@@ -997,7 +1046,7 @@ mod tests {
             let target = 10 + round;
             let f_s = Arc::clone(&f);
             let signaller = std::thread::spawn(move || {
-                set(f_s.ptr(), target);
+                assert!(set(f_s.ptr(), target));
             });
             let hr = fence(f.ptr()).wait_null_event_with(target, || {
                 std::thread::yield_now();
@@ -1024,7 +1073,7 @@ mod tests {
         assert_eq!(set_event_on_completion(f.ptr(), 4, ev_later), S_OK);
         assert_eq!(unsafe { WaitForSingleObject(ev_later, 0) }, WAIT_TIMEOUT);
 
-        set(f.ptr(), 4);
+        assert!(set(f.ptr(), 4));
         assert_eq!(unsafe { WaitForSingleObject(ev_later, 1000) }, WAIT_OBJECT_0);
 
         unsafe {
@@ -1073,7 +1122,7 @@ mod tests {
         let signaler = std::thread::spawn(move || {
             for target in 1..=ITERS {
                 r_sig.wait();
-                set(f_sig.ptr(), target);
+                assert!(set(f_sig.ptr(), target));
                 d_sig.wait();
             }
         });
@@ -1106,13 +1155,13 @@ mod tests {
         let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
         assert!(!event.is_null());
 
-        set(f.ptr(), 9);
-        set(f.ptr(), 3);
+        assert!(set(f.ptr(), 9));
+        assert!(set(f.ptr(), 3));
         assert_eq!(set_event_on_completion(f.ptr(), 8, event), S_OK);
         // Must remain unsignaled after rewind to 3.
         assert_eq!(unsafe { WaitForSingleObject(event, 0) }, WAIT_TIMEOUT);
 
-        set(f.ptr(), 8);
+        assert!(set(f.ptr(), 8));
         assert_eq!(unsafe { WaitForSingleObject(event, 1_000) }, WAIT_OBJECT_0);
         assert_eq!(fence(f.ptr()).rewind_seq.load(Ordering::Acquire) & 1, 0);
         unsafe { CloseHandle(event) };
@@ -1147,7 +1196,7 @@ mod tests {
         });
 
         fast_loaded.wait();
-        set(f.ptr(), 3);
+        assert!(set(f.ptr(), 3));
         assert_eq!(value(f.ptr()), 3);
         rewind_finished.wait();
         waiter.join().unwrap();
@@ -1157,7 +1206,7 @@ mod tests {
         assert_eq!(unsafe { WaitForSingleObject(event, 0) }, WAIT_TIMEOUT);
         assert_eq!(fence(f.ptr()).waiters.lock().unwrap().len(), 1);
 
-        set(f.ptr(), 8);
+        assert!(set(f.ptr(), 8));
         assert_eq!(unsafe { WaitForSingleObject(event, 1_000) }, WAIT_OBJECT_0);
         assert!(fence(f.ptr()).waiters.lock().unwrap().is_empty());
         assert_eq!(fence(f.ptr()).rewind_seq.load(Ordering::Acquire) & 1, 0);
@@ -1206,7 +1255,7 @@ mod tests {
                     b_drain.wait();
                 }
             });
-            set(f_rew.ptr(), 3);
+            assert!(set(f_rew.ptr(), 3));
             done_rew.store(true, Ordering::Release);
         });
 
@@ -1262,16 +1311,16 @@ mod tests {
             });
 
             loaded.wait();
-            set(f.ptr(), 3);
+            assert!(set(f.ptr(), 3));
             rewound.wait();
             f.wait_until_blocked(1);
 
             // Intermediate value below 8 must keep the caller blocked.
-            set(f.ptr(), 7);
+            assert!(set(f.ptr(), 7));
             Waiter::short_while();
             assert!(!done.load(Ordering::Acquire));
 
-            set(f.ptr(), 8);
+            assert!(set(f.ptr(), 8));
             assert!(wait_until_true(&done, HANG_GUARD));
             assert_eq!(caller.join().unwrap(), S_OK);
             assert_eq!(fence(f.ptr()).rewind_seq.load(Ordering::Acquire) & 1, 0);
@@ -1302,7 +1351,7 @@ mod tests {
             });
 
             loaded.wait();
-            set(f.ptr(), 3);
+            assert!(set(f.ptr(), 3));
             rewound.wait();
             assert_eq!(caller.join().unwrap(), S_OK);
             assert_eq!(settle_calls.load(Ordering::Relaxed), 0);
@@ -1337,7 +1386,7 @@ mod tests {
                 b_sig.wait();
                 b_rel.wait();
             });
-            set(f_sig.ptr(), 9);
+            assert!(set(f_sig.ptr(), 9));
         });
 
         before_signal.wait();
@@ -1352,7 +1401,7 @@ mod tests {
                     b_drain.wait();
                 }
             });
-            set(f_rew.ptr(), 3);
+            assert!(set(f_rew.ptr(), 3));
             done_rew.store(true, Ordering::Release);
         });
 
@@ -1396,9 +1445,10 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(Arc::clone(&abandoned));
+        let _registration = ThreadSlotHandle(Arc::clone(&abandoned));
 
         let start = Instant::now();
-        set(f.ptr(), 3);
+        assert!(set(f.ptr(), 3));
         assert!(
             start.elapsed() < Duration::from_secs(1),
             "rewind drain must not spin on an exited thread slot"
@@ -1431,6 +1481,7 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(Arc::clone(&pinned));
+        let _registration = ThreadSlotHandle(Arc::clone(&pinned));
 
         let start = Instant::now();
         assert!(
@@ -1468,10 +1519,7 @@ mod tests {
         );
         assert_eq!(pinned.active_fence.load(Ordering::Acquire), fence_addr);
 
-        SIGNAL_SLOTS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|s| !Arc::ptr_eq(s, &pinned));
+        drop(_registration);
     }
 
     #[test]
@@ -1491,6 +1539,7 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(Arc::clone(&pinned));
+        let _registration = ThreadSlotHandle(Arc::clone(&pinned));
 
         let release_held_calls = Arc::new(AtomicUsize::new(0));
         let calls_hook = Arc::clone(&release_held_calls);
@@ -1515,10 +1564,7 @@ mod tests {
         );
         assert_eq!(fence(f.ptr()).rewind_seq.load(Ordering::Acquire) & 1, 0);
 
-        SIGNAL_SLOTS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|s| !Arc::ptr_eq(s, &pinned));
+        drop(_registration);
 
         // Once the live slot is cleared, the rewind succeeds cleanly and releases held work.
         assert_eq!(signal(f.ptr(), 3), S_OK);
@@ -1544,6 +1590,7 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(Arc::clone(&stale));
+        let _registration = ThreadSlotHandle(Arc::clone(&stale));
 
         assert_eq!(release(out), 0);
         assert_eq!(
@@ -1552,23 +1599,48 @@ mod tests {
             "fence::release must scrub stale active_fence before freeing Box<Fence>"
         );
 
-        SIGNAL_SLOTS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|s| !Arc::ptr_eq(s, &stale));
+        drop(_registration);
     }
 
     #[test]
-    fn rewind_counter_tracks_strict_decreases_only() {
+    fn rewind_drain_shares_one_deadline_across_slots() {
+        let f = TestFence::new(10);
+        let first = ThreadSlotHandle::new();
+        let second = ThreadSlotHandle::new();
+        let addr = f.ptr() as usize;
+        first.0.active_fence.store(addr, Ordering::SeqCst);
+        second.0.active_fence.store(addr, Ordering::SeqCst);
+        let mut calls = 0;
+        let drained = drain_active_signals_until(fence(f.ptr()), Duration::from_millis(250), || {
+            calls += 1;
+            if calls == 1 {
+                first.0.active_fence.store(0, Ordering::Release);
+                Duration::from_millis(200)
+            } else {
+                assert_eq!(calls, 2, "second slot must not receive a fresh budget");
+                Duration::from_millis(250)
+            }
+        });
+        assert!(!drained);
+        assert_eq!(calls, 2);
+        assert_eq!(second.0.active_fence.load(Ordering::Acquire), addr);
+        drop(second);
+        assert!(drain_active_signals_with_timeout(fence(f.ptr()), Duration::ZERO));
+    }
+
+    #[test]
+    fn rewind_sequence_tracks_strict_decreases_only() {
         let f = TestFence::new(5);
-        let before = rewind_count();
-        set(f.ptr(), 5);
-        set(f.ptr(), 9);
-        assert_eq!(rewind_count(), before, "monotonic updates must not bump rewind_count");
-        set(f.ptr(), 4);
+        // Other tests can rewind other fences concurrently.
+        let seq = || fence(f.ptr()).rewind_seq.load(Ordering::Acquire);
+        let before = seq();
+        assert!(set(f.ptr(), 5));
+        assert!(set(f.ptr(), 9));
+        assert_eq!(seq(), before, "monotonic updates must not start a rewind");
+        assert!(set(f.ptr(), 4));
         assert!(
-            rewind_count() > before,
-            "strict rewind (value < prev) must bump rewind_count"
+            seq() == before + 2,
+            "strict rewind must enter and leave one rewind epoch"
         );
     }
 
@@ -1656,6 +1728,7 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(Arc::clone(&pinned));
+        let _registration = ThreadSlotHandle(Arc::clone(&pinned));
 
         let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
         let stop = Arc::new(AtomicBool::new(false));
@@ -1853,6 +1926,7 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(Arc::clone(&pinned));
+        let _registration = ThreadSlotHandle(Arc::clone(&pinned));
 
         let release_held_calls = Arc::new(AtomicUsize::new(0));
         let calls_hook = Arc::clone(&release_held_calls);
@@ -1869,10 +1943,7 @@ mod tests {
         assert_eq!(release_held_calls.load(Ordering::SeqCst), 0);
         assert_eq!(value(progress.ptr()), 0);
 
-        SIGNAL_SLOTS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|s| !Arc::ptr_eq(s, &pinned));
+        drop(_registration);
 
         // Once unpinned, rewind succeeds (emits WakeByAddressAll, still < 12 ->
         // held queue work stays held) and reaching 12 releases it.

@@ -197,6 +197,21 @@ static REFUSED: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
 static MAPS: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
 static UNMAPS: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
 
+/// Whether `LARP_WINE_NO_SPARSE`'s value `value` asks for no reserved
+/// buffers: any value other than `0` (the only off word this variable
+/// documents) once its surrounding whitespace is gone -- which cmd keeps,
+/// so `set LARP_WINE_NO_SPARSE=0 && ...` stores `"0 "` and must still undo
+/// the workaround. `None` -- unset, or not text, which `env::var` reports
+/// as `Err` too and the caller folds into `None` -- is the caller's
+/// `default` (on Wine, except on an AMD card), as before: trimming touches
+/// only the readable value.
+fn wine_no_sparse(value: Option<&str>, default: bool) -> bool {
+    match value {
+        Some(v) => v.trim() != "0",
+        None => default,
+    }
+}
+
 /// The device's tiled resources tier (0 where it is not known).
 fn tier(device: &ID3D12Device) -> i32 {
     let known = TIER.load(Ordering::Relaxed);
@@ -219,10 +234,14 @@ fn tier(device: &ID3D12Device) -> i32 {
     // mapping node` and `gpu_vaspace.c:1846/4155` asserts: the GPU virtual address space
     // map/unmap paths that vkd3d's sparse binding (UpdateTileMappings -> vkQueueBindSparse)
     // drives at every chunk map/unmap. Whole buffers take no such path.
-    let no_sparse = match std::env::var("LARP_WINE_NO_SPARSE") {
-        Ok(v) => v != "0",
-        Err(_) => crate::host::on_wine(),
-    };
+    let no_sparse = wine_no_sparse(
+        std::env::var("LARP_WINE_NO_SPARSE").ok().as_deref(),
+        crate::host::on_wine() && !crate::host::host().is_some_and(|h| h.is_amd()),
+    );
+    // Read `LARP_RT_WHOLE` before either early return below: behind them
+    // it was never read (and never warned on an unknown word) when the
+    // tier was below 1.0 or `no_sparse` already made the buffers whole.
+    let rt_whole = larp_core::switch::on("LARP_RT_WHOLE");
     if tier >= D3D12_TILED_RESOURCES_TIER_1.0 && no_sparse {
         tracing::warn!(
             tier,
@@ -233,7 +252,7 @@ fn tier(device: &ID3D12Device) -> i32 {
         TIER.store(tier, Ordering::Relaxed);
         return tier;
     }
-    if tier >= D3D12_TILED_RESOURCES_TIER_1.0 && larp_core::switch::on("LARP_RT_WHOLE") {
+    if tier >= D3D12_TILED_RESOURCES_TIER_1.0 && rt_whole {
         tracing::info!(
             tier,
             "LARP_RT_WHOLE: ray tracing's structure memory and positions' pool are made whole although the host \
@@ -291,13 +310,48 @@ fn span_chunks(width: u64, chunk: u64, at: u64, len: u64) -> Option<(u32, u32)> 
     Some(((at / chunk) as u32, ((end - 1) / chunk) as u32))
 }
 
+/// Dedicated VRAM threshold for committing streamed geometry buffers whole:
+/// 14 GiB.
+///
+/// Using 14 GiB instead of an exact `16 << 30` includes 16 GB GPUs whose
+/// driver/OS reserves a few dozen MiB (for example, cards reporting ~16,064 to
+/// 16,338 MiB instead of 16,384 MiB), while keeping 8–12 GB GPUs on sparse
+/// tile-mapped buffers.
+const GEOMETRY_WHOLE_VRAM: u64 = 14 << 30;
+
+/// Whether an adapter with `dedicated_vram` bytes has enough dedicated VRAM to
+/// commit streamed geometry buffers whole instead of tile-mapping them.
+#[inline]
+fn geometry_whole_fits(dedicated_vram: u64) -> bool {
+    dedicated_vram >= GEOMETRY_WHOLE_VRAM
+}
+
 impl Sparse {
     /// A reserved buffer of `size` bytes (on `chunk`, whole tiles) starting in `state`, with
     /// unordered access, nothing mapped. `None` below the tiled resources tier its class needs
-    /// ([`Class::tier`]) or where it cannot be made (said once): the caller makes the buffer
-    /// whole.
+    /// ([`Class::tier`]), for streamed geometry on GPUs with at least 14 GiB dedicated VRAM, or
+    /// where it cannot be made (said once): the caller makes the buffer whole.
     pub(crate) fn new(size: u64, chunk: u64, state: D3D12_RESOURCE_STATES, class: Class) -> Option<Arc<Sparse>> {
         let host = crate::host::host()?;
+        // Streamed geometry on a card with >= 14 GiB dedicated VRAM: commit
+        // whole in VRAM instead of tile-mapping. Each `UpdateTileMappings` on
+        // the graphics queue stalls the copy queue (`Host::copies_behind_tiles`),
+        // causing streaming hitches; `pieces` commits a DEFAULT VRAM buffer
+        // whole when `None` is returned (zero system RAM commit).
+        if class == Class::Geometry {
+            let vram = host.adapter_memory();
+            if geometry_whole_fits(vram) {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    tracing::info!(
+                        vram_mb = vram >> 20,
+                        "streamed geometry: buffers committed whole in VRAM, not tile-mapped \
+                         (dedicated VRAM >= 14 GiB)"
+                    );
+                });
+                return None;
+            }
+        }
         if tier(&host.device) < class.tier() || chunk == 0 || !chunk.is_multiple_of(TILE) {
             return None;
         }
@@ -628,7 +682,21 @@ pub(crate) fn counts(class: Class) -> Counts {
 
 #[cfg(test)]
 mod span_tests {
-    use super::{round_up_to_chunk, span_chunks};
+    use super::{geometry_whole_fits, round_up_to_chunk, span_chunks, wine_no_sparse};
+
+    #[test]
+    fn geometry_whole_threshold_includes_16gb_cards_with_os_reserve_and_excludes_12gb() {
+        // Unknown (0), 8 GB, and 12 GB cards stay sparse/tiled.
+        assert!(!geometry_whole_fits(0));
+        assert!(!geometry_whole_fits(8 << 30));
+        assert!(!geometry_whole_fits(12 << 30));
+        assert!(!geometry_whole_fits((14 << 30) - 1));
+        // 14 GiB boundary and 16 GB cards with slightly < 16,384 MiB reported VRAM.
+        assert!(geometry_whole_fits(14 << 30));
+        assert!(geometry_whole_fits(16_064 << 20));
+        assert!(geometry_whole_fits(16_338 << 20));
+        assert!(geometry_whole_fits(24 << 30));
+    }
 
     #[test]
     fn rounds_nonempty_width_without_overflow() {
@@ -651,5 +719,26 @@ mod span_tests {
     fn overflowing_span_end_saturates_at_buffer_end() {
         assert_eq!(span_chunks(16, 4, 15, u64::MAX), Some((3, 3)));
         assert_eq!(span_chunks(16, 4, 8, u64::MAX), Some((2, 3)));
+    }
+
+    #[test]
+    fn wine_no_sparse_is_off_only_for_trimmed_zero() {
+        // Unset (or not text: `env::var` errors there too, folded into
+        // `None` by the caller) keeps the Wine default, whatever it is.
+        assert!(wine_no_sparse(None, true), "unset on Wine");
+        assert!(!wine_no_sparse(None, false), "unset off Wine");
+        // The literal `0` -- with the trailing space cmd keeps
+        // (`set LARP_WINE_NO_SPARSE=0 && ...` stores `"0 "`) gone --
+        // undoes the workaround on either default.
+        for value in ["0", "0 ", " 0", " 0\r"] {
+            assert!(!wine_no_sparse(Some(value), true), "{value:?} on Wine");
+            assert!(!wine_no_sparse(Some(value), false), "{value:?} off Wine");
+        }
+        // `0` is the only off word here (see the variable's docs): any
+        // other set value asks for no reserved buffers, `off` included --
+        // the switch words are not widened to this variable.
+        for value in ["1", "", "00", "off"] {
+            assert!(wine_no_sparse(Some(value), false), "{value:?}");
+        }
     }
 }

@@ -23,6 +23,161 @@ pub fn put_u30(out: &mut Vec<u8>, mut value: u32) {
     }
 }
 
+fn read_u30(bytes: &[u8], at: &mut usize) -> Option<u32> {
+    read_u32(bytes, at).filter(|&value| value <= 0x3fff_ffff)
+}
+
+/// ABC int and uint pool entries both use variable-length 32-bit encoding.
+fn read_u32(bytes: &[u8], at: &mut usize) -> Option<u32> {
+    let mut value = 0u32;
+    for shift in (0..35).step_by(7) {
+        let byte = *bytes.get(*at)?;
+        *at += 1;
+        if shift == 28 && byte & 0xf0 != 0 {
+            return None;
+        }
+        value |= u32::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return Some(value);
+        }
+    }
+    None
+}
+
+/// Rename selected package-qualified QNames in a DoABC constant pool. Only
+/// the local name changes; all other multinames, pool indices and bytecode
+/// remain intact. This frees an asset class name for a live replacement
+/// without changing unrelated classes that share the same local-name string.
+pub(crate) fn rename_asset_classes(body: &[u8], names: &[&[u8]]) -> Option<Vec<u8>> {
+    let mut at = 4 + body.get(4..)?.iter().position(|&b| b == 0)? + 1;
+    // ABC 46.16, used by these AS3 movies.
+    if body.get(at..at + 4)? != [16, 0, 46, 0] {
+        return None;
+    }
+    at += 4;
+    // The int and uint pools: u30 counts, 32-bit entries.
+    for _ in 0..2 {
+        let count = read_u30(body, &mut at)?;
+        if count as usize > body.len().saturating_sub(at) + 1 {
+            return None;
+        }
+        for _ in 1..count {
+            read_u32(body, &mut at)?;
+        }
+    }
+    let doubles = read_u30(body, &mut at)?.saturating_sub(1) as usize;
+    at = at.checked_add(doubles.checked_mul(8)?)?;
+    body.get(..at)?;
+    let pool_start = at;
+    let count = read_u30(body, &mut at)?;
+    if count as usize > body.len().saturating_sub(at) + 1 {
+        return None;
+    }
+    let mut strings = vec![Vec::new()];
+    for _ in 1..count {
+        let len = read_u30(body, &mut at)? as usize;
+        let end = at.checked_add(len)?;
+        strings.push(body.get(at..end)?.to_vec());
+        at = end;
+    }
+    let pool_end = at;
+    let count = read_u30(body, &mut at)?;
+    if count as usize > body.len().saturating_sub(at) + 1 {
+        return None;
+    }
+    let mut namespaces = vec![0];
+    for _ in 1..count {
+        let kind = *body.get(at)?;
+        if !matches!(kind, 0x05 | 0x08 | 0x16..=0x1a) {
+            return None;
+        }
+        at += 1;
+        namespaces.push(read_u30(body, &mut at)?);
+    }
+    let count = read_u30(body, &mut at)?;
+    if count as usize > body.len().saturating_sub(at) + 1 {
+        return None;
+    }
+    for _ in 1..count {
+        let count = read_u30(body, &mut at)?;
+        if count as usize > body.len().saturating_sub(at) {
+            return None;
+        }
+        for _ in 0..count {
+            read_u30(body, &mut at)?;
+        }
+    }
+    let multinames_start = at;
+    let count = read_u30(body, &mut at)?;
+    if count as usize > body.len().saturating_sub(at) + 1 {
+        return None;
+    }
+    let mut multinames = Vec::new();
+    put_u30(&mut multinames, count);
+    let mut changed = false;
+    for _ in 1..count {
+        let start = at;
+        let kind = *body.get(at)?;
+        at += 1;
+        if matches!(kind, 0x07 | 0x0d) {
+            let ns = read_u30(body, &mut at)?;
+            let name = read_u30(body, &mut at)?;
+            let package = strings.get(*namespaces.get(ns as usize)? as usize)?;
+            let local = strings.get(name as usize)?;
+            let selected = names.iter().any(|full| {
+                full.strip_prefix(package.as_slice())
+                    .and_then(|s| s.strip_prefix(b"."))
+                    == Some(local.as_slice())
+            });
+            multinames.push(kind);
+            put_u30(&mut multinames, ns);
+            if selected {
+                let renamed = [b"LarpStored_".as_slice(), local].concat();
+                let index = index_of(&mut strings, renamed) - 1;
+                put_u30(&mut multinames, index);
+                changed = true;
+            } else {
+                put_u30(&mut multinames, name);
+            }
+        } else {
+            let fields = match kind {
+                0x0f | 0x10 | 0x1b | 0x1c => 1,
+                0x09 | 0x0e => 2,
+                0x11 | 0x12 => 0,
+                0x1d => {
+                    read_u30(body, &mut at)?;
+                    let args = read_u30(body, &mut at)?;
+                    if args as usize > body.len().saturating_sub(at) {
+                        return None;
+                    }
+                    for _ in 0..args {
+                        read_u30(body, &mut at)?;
+                    }
+                    0
+                }
+                _ => return None,
+            };
+            for _ in 0..fields {
+                read_u30(body, &mut at)?;
+            }
+            multinames.extend(body.get(start..at)?);
+        }
+    }
+    if !changed {
+        return Some(body.to_vec());
+    }
+    let mut out = body.get(..pool_start)?.to_vec();
+    put_u30(&mut out, u32::try_from(strings.len()).ok()?);
+    for string in &strings[1..] {
+        put_u30(&mut out, u32::try_from(string.len()).ok()?);
+        out.extend(string);
+    }
+    out.extend(body.get(pool_end..multinames_start)?);
+    out.extend(multinames);
+    out.extend(body.get(at..)?);
+    Some(out)
+}
+
 /// A method body's instructions.
 #[derive(Default)]
 pub struct Code(pub Vec<u8>);
@@ -455,7 +610,118 @@ impl Abc {
 
 #[cfg(test)]
 mod tests {
-    use super::{Abc, put_u30};
+    use super::{Abc, put_u30, read_u30, read_u32, rename_asset_classes};
+
+    // Decode the constant pools produced by this writer independently of
+    // the rewriter; the remaining ABC must stay byte-for-byte identical.
+    fn qnames(body: &[u8]) -> (Vec<(Vec<u8>, Vec<u8>)>, &[u8]) {
+        fn u(bytes: &[u8], at: &mut usize) -> usize {
+            let mut value = 0;
+            for shift in (0..35).step_by(7) {
+                let b = bytes[*at];
+                *at += 1;
+                value |= usize::from(b & 127) << shift;
+                if b & 128 == 0 {
+                    return value;
+                }
+            }
+            panic!("bad integer");
+        }
+        let mut at = 4 + body[4..].iter().position(|&b| b == 0).unwrap() + 1 + 4;
+        assert_eq!(&body[at..at + 3], &[0, 0, 0]);
+        at += 3;
+        let count = u(body, &mut at);
+        let mut strings = vec![Vec::new()];
+        for _ in 1..count {
+            let len = u(body, &mut at);
+            strings.push(body[at..at + len].to_vec());
+            at += len;
+        }
+        let count = u(body, &mut at);
+        let mut namespaces = vec![0];
+        for _ in 1..count {
+            assert_eq!(body[at], 0x16);
+            at += 1;
+            namespaces.push(u(body, &mut at));
+        }
+        assert_eq!(u(body, &mut at), 0);
+        let count = u(body, &mut at);
+        let mut names = Vec::new();
+        for _ in 1..count {
+            assert_eq!(body[at], 7);
+            at += 1;
+            let ns = u(body, &mut at);
+            let name = u(body, &mut at);
+            names.push((strings[namespaces[ns]].clone(), strings[name].clone()));
+        }
+        (names, &body[at..])
+    }
+
+    #[test]
+    fn replacing_an_asset_class_preserves_other_namespaces_and_the_abc_program() {
+        let mut abc = Abc::new();
+        for i in 0..150 {
+            abc.sprite_asset(format!("platform_xbsx.input_icons.Main_Button_{i}").as_bytes())
+                .unwrap();
+        }
+        abc.sprite_asset(b"unrelated.input_icons.Main_Button_30")
+            .unwrap();
+        let original = abc.do_abc().unwrap();
+        let renamed =
+            rename_asset_classes(&original, &[b"platform_xbsx.input_icons.Main_Button_30"])
+                .unwrap();
+        let (before, tail) = qnames(&original);
+        let (after, new_tail) = qnames(&renamed);
+        assert_eq!(
+            tail, new_tail,
+            "methods, class traits and bytecode keep their pool indices"
+        );
+        assert_eq!(before.len(), after.len());
+        for ((package, old), (new_package, new)) in before.iter().zip(&after) {
+            assert_eq!(package, new_package);
+            let wanted = if package == b"platform_xbsx.input_icons" && old == b"Main_Button_30" {
+                b"LarpStored_Main_Button_30".as_slice()
+            } else {
+                old.as_slice()
+            };
+            assert_eq!(new, wanted);
+        }
+        assert!(after.contains(&(
+            b"unrelated.input_icons".to_vec(),
+            b"Main_Button_30".to_vec()
+        )));
+        assert_eq!(
+            rename_asset_classes(&original, &[b"absent.Main_Button_30"]),
+            Some(original)
+        );
+    }
+
+    #[test]
+    fn malformed_or_unsupported_abc_pools_are_not_rewritten() {
+        for body in [
+            vec![],
+            vec![0; 8],
+            vec![0, 0, 0, 0, 0, 17, 0, 46, 0],
+            vec![0, 0, 0, 0, 0, 16, 0, 46, 0, 255, 255, 255, 255, 255],
+        ] {
+            assert!(
+                rename_asset_classes(&body, &[b"platform_xbsx.input_icons.Main_Button_30"])
+                    .is_none()
+            );
+        }
+        let mut abc = Abc::new();
+        abc.sprite_asset(b"platform_xbsx.input_icons.Main_Button_30")
+            .unwrap();
+        let good = abc.do_abc().unwrap();
+        let pool_end = good.len() - qnames(&good).1.len();
+        for end in 0..pool_end {
+            assert!(
+                rename_asset_classes(&good[..end], &[b"platform_xbsx.input_icons.Main_Button_30"])
+                    .is_none(),
+                "cut at {end}"
+            );
+        }
+    }
 
     #[test]
     fn u30_takes_seven_bits_a_byte_low_first() {
@@ -467,9 +733,44 @@ mod tests {
     }
 
     #[test]
+    fn u30_reader_rejects_bits_above_the_30_bit_limit() {
+        let mut at = 0;
+        assert_eq!(
+            read_u30(&[0xff, 0xff, 0xff, 0xff, 0x03], &mut at),
+            Some(0x3fff_ffff)
+        );
+
+        let mut at = 0;
+        assert_eq!(read_u30(&[0xff, 0xff, 0xff, 0xff, 0x04], &mut at), None);
+    }
+
+    #[test]
+    fn u32_reader_takes_the_full_32_bits_but_no_more() {
+        let mut at = 0;
+        assert_eq!(
+            read_u32(&[0xff, 0xff, 0xff, 0xff, 0x0f], &mut at),
+            Some(u32::MAX)
+        );
+        assert_eq!(at, 5);
+
+        let mut at = 0;
+        assert_eq!(
+            read_u32(&[0x80, 0x80, 0x80, 0x80, 0x04], &mut at),
+            Some(0x4000_0000)
+        );
+
+        let mut at = 0;
+        assert_eq!(read_u32(&[0xff, 0xff, 0xff, 0xff, 0x10], &mut at), None);
+
+        let mut at = 0;
+        assert_eq!(read_u32(&[0x80, 0x80, 0x80, 0x80, 0x80], &mut at), None);
+    }
+
+    #[test]
     fn a_sprite_asset_class_is_compiled_as_the_titles_own_are() {
         let mut abc = Abc::new();
-        abc.sprite_asset(b"platform_keys.input_icons.Main_Button_33").unwrap();
+        abc.sprite_asset(b"platform_keys.input_icons.Main_Button_33")
+            .unwrap();
         let body = abc.do_abc().unwrap();
         // Lazily initialised, unnamed, then version 46.16.
         assert_eq!(&body[..9], &[1, 0, 0, 0, 0, 16, 0, 46, 0]);
@@ -483,5 +784,38 @@ mod tests {
         let code = &body[script + 5..];
         assert_eq!(code.iter().filter(|&&op| op == 0x30).count() >= 8, true);
         assert!(at(&[0x1D; 7]).is_some());
+    }
+
+    #[test]
+    fn int_and_uint_pool_entries_may_use_the_full_32_bits() {
+        // #5922: int entries are s32 and uint entries u32 (only the counts
+        // are u30), so -1 and 2^30 are ordinary pool values. The writer
+        // emits empty int/uint/double pools; splice one entry into each.
+        let mut abc = Abc::new();
+        abc.sprite_asset(b"platform_xbsx.input_icons.Main_Button_30")
+            .unwrap();
+        let good = abc.do_abc().unwrap();
+        assert_eq!(
+            &good[9..12],
+            &[0, 0, 0],
+            "empty int/uint/double pool counts"
+        );
+        let mut body = good[..9].to_vec();
+        body.extend([
+            2, 0xff, 0xff, 0xff, 0xff, 0x0f, 2, 0x80, 0x80, 0x80, 0x80, 0x04, 0,
+        ]);
+        body.extend(&good[12..]);
+        assert_eq!(
+            rename_asset_classes(&body, &[b"absent.Main_Button_30"]),
+            Some(body.clone()),
+            "a pool walk that renames nothing must still succeed unchanged"
+        );
+        let renamed = rename_asset_classes(&body, &[b"platform_xbsx.input_icons.Main_Button_30"])
+            .expect("int -1 and uint 2^30 entries do not make the pool unreadable");
+        let stored: &[u8] = b"LarpStored_Main_Button_30";
+        assert!(
+            renamed.windows(stored.len()).any(|w| w == stored),
+            "the selected class was renamed"
+        );
     }
 }

@@ -336,6 +336,16 @@ impl OwnedIndex {
         self.table.write().unwrap_or_else(|e| e.into_inner())
     }
 
+    #[cfg(any(feature = "diagnostics", test))]
+    fn guard_cpu_read(&self, at: usize, len: usize) -> Option<impl Drop + '_> {
+        let end = at.checked_add(len)?;
+        let owned = self.read();
+        if meeting(&owned.map, at, end).next().is_some() {
+            return None;
+        }
+        Some(owned)
+    }
+
     #[inline]
     fn owned(&self, at: usize, len: usize) -> bool {
         let end = at.saturating_add(len.max(1));
@@ -886,6 +896,12 @@ pub(crate) fn touches_taken(at: usize, len: usize) -> bool {
     OWNED.touches_taken(at, len)
 }
 
+/// Holds off ownership changes during a diagnostic preview of CPU bytes.
+#[cfg(any(feature = "diagnostics", test))]
+pub(crate) fn guard_cpu_read(at: usize, len: usize) -> Option<impl Drop> {
+    OWNED.guard_cpu_read(at, len)
+}
+
 /// Whether all of `[at, at + len)` lies in one taken buffer.
 #[inline]
 pub(crate) fn in_taken(at: usize, len: usize) -> bool {
@@ -1029,7 +1045,7 @@ pub(crate) fn log_pool(textures: &[(usize, usize, u64)], all: &[(usize, usize, u
     // the card's memory (64 KiB steps).
     let mut buffers = [0u64; 4];
     let mut buffer_ranges = Vec::new();
-    static DUMP: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("LARP_ALIAS_POOL_DUMP").is_some_and(|v| v == "1"));
+    static DUMP: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("LARP_ALIAS_POOL_DUMP").is_some_and(|v| v.to_str().is_some_and(|s| s.trim() == "1")));
     let mut window_ranges = Vec::new();
     for &(from, to) in &pool {
         for (start, len, window) in crate::shadow::owned_in(from as u64, to as u64) {
@@ -1858,10 +1874,12 @@ pub(crate) fn log(frames: f64) {
             .map(|(n, w)| format!("{} {w}", n.load(Relaxed)))
             .collect();
         let [taken, taken_bytes] = taken_now();
+        let [packed, packed_heaps, packed_refused] = crate::copyheaps::counts();
         tracing::debug!(
             "  memory the GPU owns: {} alias pool ranges ({}) and {taken} taken buffers of the write-combined heap \
              ({:.1} MB); {copies} host copies alive in the card's memory ({:.1} MB), {windows} of them windows \
-             outside buffers; since the start: {}",
+             outside buffers; small copies (theirs and buffer objects') packed in heaps they share since the start: \
+             {packed} in {packed_heaps} heaps, {packed_refused} refused; since the start: {}",
             owned.len(),
             owned.iter().map(|(b, n)| format!("{b:#x}+{n:#x}")).collect::<Vec<_>>().join(", "),
             taken_bytes as f64 / 1e6,
@@ -2117,6 +2135,12 @@ mod tests {
             reference.insert(0x5000, (0x8000, Owner::Pool));
         }
         check_all(&idx, &reference);
+        assert!(idx.guard_cpu_read(0x4ff1, 16).is_none());
+        assert!(idx.guard_cpu_read(usize::MAX - 8, 16).is_none());
+        let adjacent = idx.guard_cpu_read(0x4ff0, 16).unwrap();
+        assert!(idx.table.try_write().is_err());
+        drop(adjacent);
+        assert!(idx.table.try_write().is_ok());
 
         // 3. Single taken buffer adjacent to nothing [0x2000, 0x3000) — gap [0x3000, 0x5000) stays lock-free.
         {

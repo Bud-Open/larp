@@ -13,9 +13,11 @@ Two open PRs on the same base branch are related when they:
 
 - share a commit (one is stacked on the other);
 - name the same issue or PR after a keyword such as `Fixes`, `Closes`,
-  `Supersedes`, `Replaces`, `Duplicate of`, `Follow-up to` or `Depends on`.
-  A bare `#376` does not count, because the PR template mentions it. An issue
-  named by more than 8 open PRs is an umbrella and is ignored;
+  `Supersedes`, `Replaces`, `Duplicate of`, `Follow-up to` or `Depends on`,
+  also when the number is written as code or as a link (`` `#12` ``,
+  `[#12](...)`). A bare `#376` does not count, because the PR template
+  mentions it. An issue named by more than 8 open PRs is an umbrella and is
+  ignored;
 - change the same source file. Docs, locales, `Cargo.toml`, `Cargo.lock` and
   `.gitignore` do not count. Neither do hub files changed by more than 8 open
   PRs, such as `crates/larp-gpu/src/host.rs`, nor any file of a PR that changes
@@ -36,3 +38,15 @@ them, because those overlaps never form a group.
 
 `--from-json` and `--save-json` read and write the fetched PRs, so the
 thresholds can be tuned without calling GitHub again.
+
+## Find matching PR patch IDs
+
+Compare a related set of open PRs without changing branches or repository state:
+
+    python patch_duplicates.py --pr 2507 2505 2469
+    python patch_duplicates.py --pr 2507 2505 2469 --json
+
+The tool runs `gh pr diff` and groups matching `git patch-id --verbatim` values while preserving whitespace. Matches are candidates only: patch IDs preserve whitespace but do not compare all context, so inspect the complete diffs before deciding.
+It is deliberately read-only and requires at least two explicit PR numbers; it
+never closes PRs or assumes that different patch IDs mean changes are unrelated.
+Patch IDs are a triage hint, not a substitute for comparing the actual diffs and reviewing source.

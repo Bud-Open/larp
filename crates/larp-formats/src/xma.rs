@@ -1015,6 +1015,7 @@ impl Decoder {
     /// ([`Decoder::carry`]); one of other channels is not taken.
     pub fn resume(&mut self, carry: &Carry) -> bool {
         if carry.samples.len() != FRAME_SAMPLES / 2 * self.channels
+            || carry.samples.iter().any(|sample| !sample.is_finite())
             || (0..self.channels).any(|c| {
                 let len = usize::from(carry.block_len[c]);
                 !(MIN_SUBFRAME..=FRAME_SAMPLES).contains(&len) || !len.is_power_of_two()
@@ -1900,9 +1901,20 @@ mod tests {
             }
             put_at(&mut frame, &mut bw, c0_end >> (32 - c0_end_len), c0_end_len as u32);
         }
-        let total_bits = bw + 8;
-        set_bits(&mut frame, 0, LENGTH_BITS, total_bits as u32);
-        (decoder, frame, total_bits)
+        // One padding bit and the final "more frames" bit, clear for a standalone frame.
+        put_at(&mut frame, &mut bw, 0, 2);
+        set_bits(&mut frame, 0, LENGTH_BITS, bw as u32);
+        (decoder, frame, bw)
+    }
+
+    #[test]
+    fn stereo_fixture_declares_the_coded_payload_and_two_trailer_bits() {
+        let (mut decoder, frame, bits) = stereo_frame();
+        let mut reader = Bits { data: &frame, pos: 0, end: bits };
+        let declared = reader.read(LENGTH_BITS) as usize;
+        assert_eq!(declared, bits);
+        decoder.frame(&mut reader, declared).unwrap();
+        assert_eq!(declared, reader.consumed() + 2);
     }
 
     /// What a hand-built stereo frame decodes to, pinned in source: the
@@ -2671,6 +2683,26 @@ mod tests {
             block_len: [256, 100],
             samples: vec![0.125; FRAME_SAMPLES],
         };
+        assert!(!dec.resume(&bad));
+        assert_eq!(dec.carry(), before);
+    }
+
+    #[test]
+    fn resume_rejects_non_finite_samples_without_clobbering_state() {
+        let mut dec = Decoder::new(1, 48_000);
+        let valid = Carry {
+            block_len: [128, 128],
+            samples: vec![0.125; FRAME_SAMPLES / 2],
+        };
+        assert!(dec.resume(&valid));
+        let before = dec.carry();
+
+        let mut bad = valid;
+        bad.samples[0] = f32::NAN;
+        assert!(!dec.resume(&bad));
+        assert_eq!(dec.carry(), before);
+
+        bad.samples[0] = f32::INFINITY;
         assert!(!dec.resume(&bad));
         assert_eq!(dec.carry(), before);
     }

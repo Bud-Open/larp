@@ -106,6 +106,10 @@ struct Choice {
 
 static CHOICE: OnceLock<Choice> = OnceLock::new();
 
+/// Original asset-linkage classes may use the probe only after its hook
+/// was installed. Keep this separate from the trampoline pointer.
+static LIVE_LINKAGE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// The styles drawn; key caps until the hook is placed.
 fn styles() -> &'static [Style] {
     CHOICE.get().map_or(&[Style::KeyCaps], |choice| &choice.styles)
@@ -125,6 +129,7 @@ fn choice_code(style: Option<Style>) -> u8 {
         None => 0,
         Some(Style::KeyCaps) => 1,
         Some(Style::PlayStation) => 2,
+        Some(Style::Nintendo) => 3,
     }
 }
 
@@ -138,6 +143,9 @@ fn log_choice(style: Option<Style>) {
         Some(Style::KeyCaps) => tracing::info!("prompts: the title loads the icon movie with key caps"),
         Some(Style::PlayStation) => {
             tracing::info!("prompts: the title loads the icon movie with PlayStation symbols");
+        }
+        Some(Style::Nintendo) => {
+            tracing::info!("prompts: the title loads the icon movie with Nintendo labels");
         }
     }
 }
@@ -185,6 +193,7 @@ struct Stored {
 struct Combined {
     original: Box<[u8]>,
     base: Option<Style>,
+    link_originals: bool,
     movie: &'static [u8],
 }
 
@@ -279,6 +288,8 @@ pub unsafe fn install(
     });
     if let Err(error) = placed {
         tracing::warn!(%error, "prompts: icons on screen change look only when the icon movie loads again");
+    } else {
+        LIVE_LINKAGE.store(true, Ordering::Release);
     }
     Ok(())
 }
@@ -294,13 +305,17 @@ struct InMemory<'a> {
 
 impl<'a> InMemory<'a> {
     /// `None` when the text names no movie, or one shorter than a movie's
-    /// header or larger than this module copies.
+    /// header or larger than this module copies, or one whose span starts
+    /// near the top of the address space and would wrap past its end.
     fn parse(text: &'a str) -> Option<Self> {
         let (fields, tag) = text.strip_prefix("memory:$")?.split_once(':')?;
         let mut fields = fields.split(',');
         let address = usize::from_str_radix(fields.next()?, 16).ok()?;
         let len: usize = fields.next()?.parse().ok()?;
-        (address != 0 && (gfx::HEADER_BYTES..=LARGEST_MOVIE_BYTES).contains(&len)).then_some(Self {
+        // The span is read as `address..address + len`, so one that wraps
+        // names bytes past the end of the address space.
+        let span_fits = address != 0 && address.checked_add(len).is_some();
+        (span_fits && (gfx::HEADER_BYTES..=LARGEST_MOVIE_BYTES).contains(&len)).then_some(Self {
             address,
             len,
             tag,
@@ -449,6 +464,10 @@ fn redrawn(
                     bytes = redrawn.len(),
                     "prompts: PlayStation symbols drawn into the icon movie"
                 ),
+                Style::Nintendo => tracing::info!(
+                    bytes = redrawn.len(),
+                    "prompts: Nintendo labels drawn into the icon movie"
+                ),
             }
             return Ok(Some(redrawn));
         }
@@ -475,10 +494,23 @@ fn combined(
     base_movie: &'static [u8],
     looks: &[(Option<Style>, &[u8])],
 ) -> &'static [u8] {
+    let link_originals = LIVE_LINKAGE.load(Ordering::Acquire);
+    // Linkage/export consumers must share the live class as well. Their
+    // underlying geometry stays Xbox, so an AS3-less image consumer or a
+    // refused transform cannot retain a keyboard snapshot.
+    let (base, base_movie) = if link_originals {
+        (None, own_movie(original))
+    } else {
+        (base, base_movie)
+    };
     let made_before = |kept: &Kept| {
         kept.combined
             .iter()
-            .find(|made| made.base == base && *made.original == *original)
+            .find(|made| {
+                made.base == base
+                    && made.link_originals == link_originals
+                    && *made.original == *original
+            })
             .map(|made| made.movie)
     };
     {
@@ -486,11 +518,11 @@ fn combined(
         if let Some(movie) = made_before(&kept) {
             return movie;
         }
-        if kept.combined.len() >= MOST_DRAWN * 3 {
+        if kept.combined.len() >= MOST_DRAWN * super::LOOKS.len() {
             return base_movie;
         }
     }
-    let (movie, exported) = match with_alternates(base_movie, looks) {
+    let (movie, exported) = match with_alternates(base_movie, looks, link_originals) {
         Ok(made) => made,
         Err(_) => {
             warn_once(Warning::NoAlternates);
@@ -505,6 +537,7 @@ fn combined(
     kept.combined.push(Combined {
         original: original.into(),
         base,
+        link_originals,
         movie,
     });
     drop(kept);
@@ -655,13 +688,14 @@ extern "system" fn movie_address(this: *mut c_void, out: *mut UiString, location
 
 /// Which icon numbers each look ([`look_index`]) is exported under in every
 /// icon movie served, as bits; none until one is made.
-static EXPORTED: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+static EXPORTED: [AtomicU64; super::LOOKS.len()] = [const { AtomicU64::new(0) }; super::LOOKS.len()];
 
 fn look_index(style: Option<Style>) -> usize {
     match style {
         None => 0,
         Some(Style::KeyCaps) => 1,
         Some(Style::PlayStation) => 2,
+        Some(Style::Nintendo) => 3,
     }
 }
 
@@ -811,6 +845,21 @@ mod tests {
     }
 
     #[test]
+    fn an_address_whose_span_wraps_is_not_in_memory() {
+        // The span `address..address + len` is read, so one that wraps past
+        // the end of the address space names bytes that do not exist.
+        for text in [
+            "memory:$FFFFFFFFFFFFFFF0,300,0:tag",
+            "memory:$FFFFFFFFFFFFFFFF,8,0:tag",
+            "memory:$FFFFFFFFFFFFFFF8,8,0:tag",
+        ] {
+            assert_eq!(InMemory::parse(text), None, "{text}");
+        }
+        // The address whose span ends on the last byte is still accepted.
+        assert!(InMemory::parse("memory:$FFFFFFFFFFFFFFF7,8,0:tag").is_some());
+    }
+
+    #[test]
     fn our_address_text_parses_back_to_our_movie() {
         let movie = [1u8; 9];
 
@@ -925,6 +974,7 @@ mod tests {
             None => 0,
             Some(Style::KeyCaps) => 1,
             Some(Style::PlayStation) => 2,
+            Some(Style::Nintendo) => 3,
         };
         WANTED.store(code, Ordering::Relaxed);
     }
@@ -942,10 +992,11 @@ mod tests {
         assert!(
             CHOICE
                 .set(Choice {
-                    styles: vec![Style::KeyCaps, Style::PlayStation],
+                    styles: vec![Style::KeyCaps, Style::PlayStation, Style::Nintendo],
                     pick: Box::new(|| match WANTED.load(Ordering::Relaxed) {
                         1 => Some(Style::KeyCaps),
                         2 => Some(Style::PlayStation),
+                        3 => Some(Style::Nintendo),
                         _ => None,
                     }),
                 })
@@ -1003,6 +1054,14 @@ mod tests {
         want(Some(Style::PlayStation));
         assert_eq!(ask(3, &name, &two), symbols, "each style is drawn once");
 
+        want(Some(Style::Nintendo));
+        let nintendo = ask(3, &name, &two);
+        assert_eq!(nintendo.len(), 1);
+        assert_ne!(nintendo, xbox);
+        assert_ne!(nintendo, symbols);
+        assert_ne!(nintendo, served);
+        assert_eq!(ask(3, &name, &two), nintendo, "Nintendo style is cached too");
+
         // Every served copy exports each look's icons, and an icon's class
         // is looked up as its live class, which shows the look picked now:
         // the probe the live icons ask each frame names that look's marker.
@@ -1016,6 +1075,8 @@ mod tests {
         assert_eq!(redirected(LOOK_PROBE), Some(LOOK_MARKERS[2]));
         want(Some(Style::KeyCaps));
         assert_eq!(redirected(LOOK_PROBE), Some(LOOK_MARKERS[1]));
+        want(Some(Style::Nintendo));
+        assert_eq!(redirected(LOOK_PROBE), Some(LOOK_MARKERS[3]));
         want(None);
         assert_eq!(redirected(LOOK_PROBE), Some(LOOK_MARKERS[0]));
         // Other classes, and icons no copy exports, are looked up as asked.
@@ -1023,7 +1084,63 @@ mod tests {
         assert_eq!(redirected(b"rockstar.input_icons.InputIconV2"), None);
         let all = exported.iter().fold(0, |all, &look| all | look);
         let missing = (0..u64::BITS).find(|&n| all & (1 << n) == 0).unwrap();
-        assert_eq!(redirected(&[ICON_CLASS, missing.to_string().as_bytes()].concat()), None);
+        assert_eq!(
+            redirected(&[ICON_CLASS, missing.to_string().as_bytes()].concat()),
+            None
+        );
+
+        // With the lookup hook installed, an importer that caches the
+        // original exported class receives the same live movie regardless
+        // of the input device at load time. Its probe selects the style.
+        struct ResetLinkage(bool);
+        impl Drop for ResetLinkage {
+            fn drop(&mut self) {
+                super::LIVE_LINKAGE.store(self.0, Ordering::Release);
+            }
+        }
+        let _reset = ResetLinkage(super::LIVE_LINKAGE.swap(true, Ordering::AcqRel));
+        ask(0, &name, &two);
+        want(Some(Style::KeyCaps));
+        let cached_tip = ask(3, &name, &two);
+        for (style, marker) in [
+            (None, 0),
+            (Some(Style::PlayStation), 2),
+            (Some(Style::Nintendo), 3),
+            (Some(Style::KeyCaps), 1),
+        ] {
+            want(style);
+            assert_eq!(
+                ask(3, &name, &two),
+                cached_tip,
+                "cached tips do not need to reload for {style:?}"
+            );
+            assert_eq!(redirected(LOOK_PROBE), Some(LOOK_MARKERS[marker]));
+        }
+
+        // An unsupported original ABC must preserve stock controller art
+        // rather than falling back to a keyboard-drawn snapshot.
+        let mut broken = icons.clone();
+        let end = super::super::fixtures::tag(0, &[]);
+        broken.truncate(broken.len() - end.len());
+        broken.extend(super::super::fixtures::tag(82, &[1, 0, 0, 0, 0, 0]));
+        broken.extend(end);
+        let len = broken.len() as u32;
+        broken[4..8].copy_from_slice(&len.to_le_bytes());
+        let fonts = std::cell::OnceCell::new();
+        let keys = super::redrawn(&broken, Style::KeyCaps, &fonts)
+            .ok()
+            .flatten()
+            .unwrap();
+        let own = super::own_movie(&broken);
+        assert_eq!(
+            super::combined(
+                &broken,
+                Some(Style::KeyCaps),
+                keys,
+                &[(None, own), (Some(Style::KeyCaps), keys)]
+            ),
+            own
+        );
     }
 
     /// What the stand-in lookup answers for a name of ours.
@@ -1067,7 +1184,14 @@ mod tests {
 
     #[test]
     fn a_lookup_of_ours_that_finds_no_class_falls_back_to_the_titles_name() {
-        CLASS_LOOKUP.store(stand_in as *const () as usize, Ordering::Release);
+        struct RestoreLookup(usize);
+        impl Drop for RestoreLookup {
+            fn drop(&mut self) {
+                CLASS_LOOKUP.store(self.0, Ordering::Release);
+            }
+        }
+        let _restore =
+            RestoreLookup(CLASS_LOOKUP.swap(stand_in as *const () as usize, Ordering::AcqRel));
         // The live icons' probe is always looked up as a name of ours.
         let asked = LOOK_PROBE;
         let object = |out: &[u32; 8]| {

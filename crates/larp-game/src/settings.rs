@@ -33,6 +33,8 @@ pub enum Target {
     /// The driver's low latency mode (`larp_gpu::reflex`): 0 off, 1 on,
     /// 2 on with boost.
     Reflex,
+    /// AMD Radeon Anti-Lag 2 (`larp_gpu::antilag`): 0 off, 1 on.
+    AntiLag2,
     /// What answers the title's upscaler (`larp_gpu::dlss`): 0 the
     /// title's own, 1 DLSS, 2 FSR.
     Upscaler,
@@ -41,6 +43,14 @@ pub enum Target {
     Sharpening,
     /// Live exposure brightness offset in EV (`larp_gpu::planes`): -2.0 to +2.0.
     Exposure,
+    /// HDR10 output (`larp_gpu::hdr`): 0 off, 1 on.
+    HdrOutput,
+    /// The SDR picture's white on an HDR10 output, in nits
+    /// (`larp_gpu::hdr`): 80 to 500.
+    HdrPaperWhite,
+    /// The peak luminance the title is told the display has, in nits
+    /// (`larp_gpu::hdr`): 200 to 10000.
+    HdrPeakNits,
     HudPlacement,
     HudScale,
     /// The pictures frame generation makes to each of the title's frames
@@ -57,6 +67,21 @@ pub enum Target {
     /// The title's first-person view (`larp_hle::firstperson`): 0 off,
     /// 1 on.
     FirstPerson,
+    /// The title's vignette (`larp_hle::screenfx`): 0 left out, 1 as the
+    /// title draws it.
+    Vignette,
+    /// The title's film grain (`larp_hle::screenfx`): 0 left out, 1 as the
+    /// title draws it.
+    FilmGrain,
+    /// The title's lens flares (`larp_hle::screenfx`): 0 left out, 1 as
+    /// the title draws them.
+    LensFlares,
+    /// The gameplay camera's horizontal field of view at 16:9 in one view,
+    /// degrees (`larp_hle::fov`).
+    Fov(FovView),
+    /// The title's stuck weather put right (`larp_hle::weather`): 0 off,
+    /// 1 on.
+    WeatherFix,
     /// Display language for the layer's menu, overlay and advisor
     /// (`larp_core::i18n`): index into `LANGUAGE_TAGS`, or `None` for auto.
     Language,
@@ -77,15 +102,22 @@ impl Target {
             Target::UpscalerScale => Some("performance"),
             Target::Sharpening => Some("off"),
             Target::Exposure => Some("0.0 EV"),
+            Target::HdrOutput => Some("off"),
+            Target::HdrPaperWhite => Some("150 nits"),
+            Target::HdrPeakNits => Some("the display's own"),
             Target::HudPlacement => Some("centered"),
             Target::HudScale => Some("100%"),
             Target::Reflex => Some("on"),
+            Target::AntiLag2 => Some("off"),
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
             Target::NvapiCvv => Some("off"),
             Target::Language => Some("auto"),
             Target::FirstPerson => Some("off"),
+            Target::Vignette | Target::FilmGrain | Target::LensFlares => Some("on"),
+            Target::Fov(_) => Some("the title's own"),
+            Target::WeatherFix => Some("off"),
         }
     }
 
@@ -96,19 +128,37 @@ impl Target {
             Target::Field { .. } | Target::OutputSize { .. } => true,
             Target::UpscalerScale
             | Target::Reflex
+            | Target::AntiLag2
             | Target::Upscaler
             | Target::Sharpening
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
+            | Target::HdrOutput
+            | Target::HdrPaperWhite
+            | Target::HdrPeakNits
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
+            | Target::WeatherFix
             | Target::NvapiCvv
             | Target::FirstPerson
+            | Target::Vignette
+            | Target::FilmGrain
+            | Target::LensFlares
+            | Target::Fov(_)
             | Target::Language => false,
         }
     }
+}
+
+/// The gameplay views that each have a field of view of their own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FovView {
+    ThirdOnFoot,
+    ThirdVehicle,
+    FirstOnFoot,
+    FirstVehicle,
 }
 
 /// A size as one number, a [`Choice`]'s value for [`Target::OutputSize`]:
@@ -211,6 +261,24 @@ impl Setting {
     }
 }
 
+/// Horizontal degrees at 16:9; `default` (the title's own, about 79) is the
+/// narrowest.
+const FOV: &[Choice] = &[
+    c("80", 80.0),
+    c("85", 85.0),
+    c("90", 90.0),
+    c("95", 95.0),
+    c("100", 100.0),
+    c("105", 105.0),
+    c("110", 110.0),
+    c("115", 115.0),
+    c("120", 120.0),
+];
+
+const fn fov(key: &'static str, label: &'static str, about: &'static str, view: FovView) -> Setting {
+    Setting { key, page: Page::Picture, label, about, target: Target::Fov(view), choices: FOV, when: When::Now, env: None }
+}
+
 const fn field(at: usize, kind: Kind) -> Target {
     Target::Field { at, kind }
 }
@@ -225,6 +293,22 @@ const fn untested(
     when: When,
 ) -> Setting {
     Setting { key, page: Page::Untested, label, about, target: field(at, kind), choices, when, env: None }
+}
+
+/// A setting whose effect was read in the title's code, shown on the
+/// Picture page. It keeps the file section ([`Page::Picture`]) and the
+/// menu page together; a key already written under an older section still
+/// loads, because entries are read by key.
+const fn picture(
+    key: &'static str,
+    label: &'static str,
+    about: &'static str,
+    at: usize,
+    kind: Kind,
+    choices: &'static [Choice],
+    when: When,
+) -> Setting {
+    Setting { key, page: Page::Picture, label, about, target: field(at, kind), choices, when, env: None }
 }
 
 /// Keys of options renamed so that the file's key spells the menu's label
@@ -263,7 +347,8 @@ pub fn renamed_key(key: &str) -> Option<&'static str> {
 /// title's graphics, advanced graphics and video parts: what the layer's
 /// presentation decides on this host (adapter and output, the other
 /// resolutions, refresh rate, the window, triple buffering) and the HDR
-/// fields (the layer's swap chain is not an HDR one).
+/// fields (the title is told of an HDR display by the layer, `hdr` below,
+/// not by its settings block).
 pub const SETTINGS: &[Setting] = &[
     Setting {
         key: "language",
@@ -322,7 +407,14 @@ pub const SETTINGS: &[Setting] = &[
         // target interval and the game timer's least step from it at
         // every apply.
         target: field(0x660, Kind::U32),
-        choices: &[c("30", 30.0), c("40", 40.0), c("60", 60.0)],
+        choices: &[
+            c("15", 15.0),
+            c("20", 20.0),
+            c("25", 25.0),
+            c("30", 30.0),
+            c("40", 40.0),
+            c("60", 60.0),
+        ],
         when: When::Now,
         env: Some("LARP_FRAME_RATE"),
     },
@@ -420,6 +512,54 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LARP_EXPOSURE"),
     },
     Setting {
+        key: "hdr",
+        page: Page::Picture,
+        label: "HDR10 output",
+        about: "The picture as HDR10 on a display Windows has in HDR mode; the title then makes its own HDR picture. Off is the SDR picture.",
+        target: Target::HdrOutput,
+        choices: SWITCH,
+        when: When::Start("the display is told to the title, and the swap chain's colour space chosen, once at start"),
+        env: Some("LARP_HDR"),
+    },
+    Setting {
+        key: "hdr_paper_white",
+        page: Page::Picture,
+        label: "HDR paper white (nits)",
+        about: "How bright the SDR parts (the HUD and the menus) are on an HDR10 output. Works immediately without restarting.",
+        target: Target::HdrPaperWhite,
+        choices: &[
+            c("80", 80.0),
+            c("100", 100.0),
+            c("120", 120.0),
+            c("150", 150.0),
+            c("203", 203.0),
+            c("250", 250.0),
+            c("300", 300.0),
+            c("400", 400.0),
+            c("500", 500.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_HDR_PAPER_WHITE"),
+    },
+    Setting {
+        key: "hdr_peak_nits",
+        page: Page::Picture,
+        label: "HDR peak brightness (nits)",
+        about: "The display's peak brightness as the title is told it, which its HDR tone mapping aims at. Default is what the display reports.",
+        target: Target::HdrPeakNits,
+        choices: &[
+            c("400", 400.0),
+            c("600", 600.0),
+            c("800", 800.0),
+            c("1000", 1000.0),
+            c("1500", 1500.0),
+            c("2000", 2000.0),
+            c("4000", 4000.0),
+        ],
+        when: When::Start("the display is told to the title once, at start"),
+        env: Some("LARP_HDR_MAX_NITS"),
+    },
+    Setting {
         key: "frame_generation",
         page: Page::Picture,
         label: "Frame generation",
@@ -450,6 +590,16 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LARP_REFLEX"),
     },
     Setting {
+        key: "antilag2",
+        page: Page::Picture,
+        label: "AMD Anti-Lag 2",
+        about: "The driver starts each frame's game tick as late as the card can take the frame, so what the pad does shows sooner. AMD cards. Off by itself while frame generation runs.",
+        target: Target::AntiLag2,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Now,
+        env: Some("LARP_ANTILAG2"),
+    },
+    Setting {
         key: "texture_detail",
         page: Page::Picture,
         label: "Texture detail",
@@ -478,6 +628,50 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Now,
         env: Some("LARP_FIRST_PERSON"),
+    },
+    fov("fov_third_on_foot", "FOV: third person, on foot", "Width of the view behind the character on foot, in horizontal degrees at 16:9. Default is the title's own. Game build 1.0.2.1 only. The number is exact for the title's normal view; where its camera is wider or tighter, so is yours.", FovView::ThirdOnFoot),
+    fov("fov_third_vehicle", "FOV: third person, vehicle", "Width of the view behind a vehicle you are in, in horizontal degrees at 16:9. Default is the title's own. Game build 1.0.2.1 only. The number is exact for the title's normal view; where its camera is wider or tighter, so is yours.", FovView::ThirdVehicle),
+    fov("fov_first_on_foot", "FOV: first person, on foot", "Width of the first-person view on foot, in horizontal degrees at 16:9. Default is the title's own. Game build 1.0.2.1 only. The number is exact for the title's normal view; where its camera is wider or tighter, so is yours.", FovView::FirstOnFoot),
+    fov("fov_first_vehicle", "FOV: first person, vehicle", "Width of the first-person view in a vehicle, in horizontal degrees at 16:9. Default is the title's own. Game build 1.0.2.1 only. The number is exact for the title's normal view; where its camera is wider or tighter, so is yours.", FovView::FirstVehicle),
+    Setting {
+        key: "vignette",
+        page: Page::Picture,
+        label: "Vignette",
+        about: "The darkened corners and edges of the picture, also when aiming or moving fast. Off removes them. Game build 1.0.2.1 only.",
+        target: Target::Vignette,
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "film_grain",
+        page: Page::Picture,
+        label: "Film grain",
+        about: "Experimental: the noise the title lays over the picture. Off removes it. Not yet confirmed in game. Game build 1.0.2.1 only.",
+        target: Target::FilmGrain,
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "lens_flares",
+        page: Page::Picture,
+        label: "Lens flares",
+        about: "Experimental: the flares bright lights and the sun leave on the lens. Off removes them. Not yet confirmed in game. Game build 1.0.2.1 only.",
+        target: Target::LensFlares,
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "weather_fix",
+        page: Page::Picture,
+        label: "Weather fix",
+        about: "Experimental: puts right the title's stuck weather: expired weather holds, weather locks that scripts leave behind, and the season of the story chapter reached. Weather still changes slowly, by the title's own schedule. Game build 1.0.2.1 only.",
+        target: Target::WeatherFix,
+        choices: SWITCH,
+        when: When::Start("the hook is placed once, before the title starts"),
+        env: Some("LARP_WEATHER_FIX"),
     },
     Setting {
         key: "scaling_mode",
@@ -617,7 +811,7 @@ pub const SETTINGS: &[Setting] = &[
     untested("texture_distance_far_3", "Texture distance, far 3", "Texture detail distance scale, far models, level 3.", 0x554, Kind::F32, &[c("4", 4.0), c("8", 8.0), c("12", 12.0), c("16", 16.0), c("24", 24.0), c("32", 32.0), c("64", 64.0)], When::Now),
     untested("texture_distance_far_4", "Texture distance, far 4", "Texture detail distance scale, far models, level 4.", 0x558, Kind::F32, &[c("8", 8.0), c("16", 16.0), c("24", 24.0), c("32", 32.0), c("48", 48.0), c("64", 64.0), c("128", 128.0)], When::Now),
     untested("small_cull_threshold", "Small object cull size", "Size under which small objects are not drawn.", 0x55c, Kind::F32, &[c("0", 0.0), c("0.5", 0.5), c("1", 1.0), c("2", 2.0), c("4", 4.0)], When::Now),
-    untested("texture_upgrades_a_frame", "Texture upgrades a frame", "Texture detail upgrades the streamer makes a frame at most.", 0x560, Kind::I32, &[c("1", 1.0), c("2", 2.0), c("5", 5.0), c("10", 10.0), c("20", 20.0), c("40", 40.0)], When::Now),
+    picture("texture_upgrades_a_frame", "Texture upgrades a frame", "How many streamed texture detail levels the title upgrades each frame. Higher lets the streamer work through detail sooner and uses more card memory and GPU time; lower uses less.", 0x560, Kind::I32, &[c("1", 1.0), c("2", 2.0), c("5", 5.0), c("10", 10.0), c("20", 20.0), c("40", 40.0)], When::Now),
     untested("texture_streaming_quality", "Texture streaming quality", "Quality of texture streaming.", 0x564, Kind::I32, QUALITY, When::Now),
     untested("lens_flares_screen_res_div_exponent", "Lens flare resolution shift", "Resolution of lens flares, as a power-of-two division of the screen.", 0x568, Kind::I32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0)], When::Now),
     untested("people_texture_limit", "People texture limit", "Highest texture quality of people.", 0x57c, Kind::I32, QUALITY, When::Now),
@@ -665,6 +859,78 @@ pub const SETTINGS: &[Setting] = &[
 ];
 
 #[cfg(test)]
+mod picture_effect_tests {
+    use super::{Kind, SETTINGS, Setting, Target, When};
+
+    fn option(key: &str) -> &'static Setting {
+        SETTINGS.iter().find(|s| s.key == key).unwrap_or_else(|| panic!("{key} is no option"))
+    }
+
+    #[test]
+    fn the_screen_effects_are_switches_of_the_menu_and_the_file_with_no_variable() {
+        for (key, target) in
+            [("vignette", Target::Vignette), ("film_grain", Target::FilmGrain), ("lens_flares", Target::LensFlares)]
+        {
+            let s = option(key);
+            assert_eq!(s.target, target);
+            // F10 and settings.ini only: no variable for a look of the title's.
+            assert_eq!(s.env, None);
+            assert_eq!(s.when, When::Now);
+            assert_eq!(s.choices.iter().map(|c| (c.text, c.value)).collect::<Vec<_>>(), [("off", 0.0), ("on", 1.0)]);
+            // Left at default, the effect is as the title draws it.
+            assert_eq!(target.layer_default(), Some("on"));
+            assert!(!target.in_block());
+        }
+    }
+
+    #[test]
+    fn motion_blur_is_the_titles_own_field_and_has_no_variable() {
+        let s = option("motion_blur");
+        assert_eq!(s.target, Target::Field { at: 0x56C, kind: Kind::Bool });
+        assert_eq!(s.env, None);
+        // A field's default is the title's value.
+        assert_eq!(s.target.layer_default(), None);
+    }
+
+    #[test]
+    fn the_hdr_rows_are_the_variables_and_their_ranges() {
+        let hdr = option("hdr");
+        assert_eq!((hdr.target, hdr.env), (Target::HdrOutput, Some("LARP_HDR")));
+        assert!(matches!(hdr.when, When::Start(_)));
+        assert_eq!(hdr.target.layer_default(), Some("off"));
+        let white = option("hdr_paper_white");
+        assert_eq!((white.target, white.env, white.when), (Target::HdrPaperWhite, Some("LARP_HDR_PAPER_WHITE"), When::Now));
+        assert!(white.choices.iter().all(|c| (80.0..=500.0).contains(&c.value)));
+        // The default the layer has with nothing set is among the choices.
+        assert!(white.choices.iter().any(|c| c.value == 150.0));
+        let peak = option("hdr_peak_nits");
+        assert_eq!((peak.target, peak.env), (Target::HdrPeakNits, Some("LARP_HDR_MAX_NITS")));
+        assert!(matches!(peak.when, When::Start(_)));
+        assert!(peak.choices.iter().all(|c| (200.0..=10_000.0).contains(&c.value)));
+        for s in [hdr, white, peak] {
+            assert!(!s.target.in_block());
+        }
+    }
+}
+
+#[cfg(test)]
+mod weather_fix_tests {
+    use super::{SETTINGS, Target, When};
+
+    #[test]
+    fn the_weather_fix_is_a_switch_of_the_menu_the_file_and_its_variable_read_at_start() {
+        let s = SETTINGS.iter().find(|s| s.key == "weather_fix").expect("weather_fix is no option");
+        assert_eq!((s.target, s.env), (Target::WeatherFix, Some("LARP_WEATHER_FIX")));
+        assert_eq!(s.choices.iter().map(|c| (c.text, c.value)).collect::<Vec<_>>(), [("off", 0.0), ("on", 1.0)]);
+        // The hook is placed before the title runs, or not at all.
+        assert!(matches!(s.when, When::Start(_)));
+        // The layer's own: nothing of it goes into the title's settings block.
+        assert!(!s.target.in_block());
+        assert!(s.target.layer_default().is_some());
+    }
+}
+
+#[cfg(test)]
 mod when_tests {
     use super::{SETTINGS, When};
 
@@ -706,6 +972,30 @@ mod renamed_tests {
     }
 
     #[test]
+    fn frame_rate_offers_low_power_caps() {
+        let setting = SETTINGS
+            .iter()
+            .find(|setting| setting.key == "frame_rate")
+            .unwrap();
+        assert_eq!(setting.env, Some("LARP_FRAME_RATE"));
+        assert_eq!(
+            setting
+                .choices
+                .iter()
+                .map(|choice| (choice.text, choice.value))
+                .collect::<Vec<_>>(),
+            [
+                ("15", 15.0),
+                ("20", 20.0),
+                ("25", 25.0),
+                ("30", 30.0),
+                ("40", 40.0),
+                ("60", 60.0),
+            ]
+        );
+    }
+
+    #[test]
     fn quality_settings_name_title_only_custom_and_special() {
         let volumetrics = SETTINGS.iter().find(|s| s.key == "volumetrics_quality").unwrap();
         let water = SETTINGS.iter().find(|s| s.key == "water_quality").unwrap();
@@ -720,6 +1010,33 @@ mod renamed_tests {
             let s = SETTINGS.iter().find(|s| s.key == key).unwrap();
             assert_eq!(s.title_only_choice(4.0), None, "{key}");
             assert_eq!(s.title_only_choice(5.0), None, "{key}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod locale_tests {
+    use super::SETTINGS;
+
+    #[test]
+    fn every_option_has_label_and_about_messages_in_the_catalogues() {
+        // The menu reads `setting.{key}.label` / `.about` from the
+        // catalogues and falls back to the definition's English strings
+        // when a key is absent, so a missing key shows English in every
+        // locale instead of failing anywhere. The catalogue tests in
+        // `larp-core` only compare the catalogues with each other, so a
+        // key missing from all of them slips through. No test in this
+        // crate switches the display language, so `lookup` here reads
+        // the default (English) catalogue, which every other catalogue
+        // must match key for key.
+        for s in SETTINGS {
+            for suffix in ["label", "about"] {
+                let key = format!("setting.{}.{suffix}", s.key);
+                assert!(
+                    larp_core::i18n::lookup(&key).is_some(),
+                    "{key} is missing from the English catalogue"
+                );
+            }
         }
     }
 }

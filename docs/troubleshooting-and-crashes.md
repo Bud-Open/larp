@@ -19,6 +19,54 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
 
 ---
 
+## Safe Mode (Crash Recovery)
+
+Use Safe Mode for a title that crashes or hangs at startup, in the menu, or soon after loading, before deleting `Larp\cache` or reporting the crash. It starts the same title with the optional pieces that are the usual suspects turned off and with conservative memory budgets, so a crash caused by one of them can be told from one this PC cannot run at all.
+
+### What it turns off
+
+| Override | Effect |
+|---|---|
+| `LARP_NO_MODS=1` | No `.dll` / `.asi` mods from `mods\`. |
+| `LARP_MFG_UNLOCKER=0`, `LARP_MFG_UNLOCKER_DLL=` | The MFG Unlocker loader is not asked for and no external DLL is named. Safe Mode suppresses larp's own mod/MFG loading, **not every third-party DLL Windows can load**: a `winmm.dll` proxy beside `larp.exe` can still be loaded by NVIDIA's API even with the mod loader off. Remove that file if it is the suspect. |
+| `LARP_FRAME_GENERATION=off` | No generated frames, so the frame-generation path is not used. |
+| `LARP_DISPLAY_MODE=windowed` | A normal window instead of borderless or fullscreen. |
+| `LARP_PIPELINE_CACHE_DIR=<cache>\safe-pipelines` | A separate pipeline cache. A stale or corrupt normal `cache\pipelines` is not read, and the normal one is not changed. |
+
+When the command line does not give them, Safe Mode also uses a **2000 MB** stream budget, a **4096 MB** card budget and **Series S**. Budgets and a console passed on the command line are kept.
+
+`--safe-strict` (`LARP_SAFE_STRICT=1`) adds:
+
+| Override | Effect |
+|---|---|
+| `LARP_UPSCALER=off` | The title's own upscaler path; no DLSS/FSR/DittoSR. |
+| `LARP_SHADER_REPLACE=0` | Every shader as translated; no replacement shaders. |
+
+`LARP_AGILITY=0` is **not** part of strict: the Agility SDK runtime is chosen before the command line is read. Set `LARP_AGILITY=0` in the environment yourself if you need to bisect a device removal on Windows' own D3D12 runtime.
+
+The first Safe Mode start compiles pipelines again, because its cache starts empty. Later Safe Mode starts reuse it.
+
+`larp run` also remembers an unclean end across starts. Before it starts the title it writes `<cache>\safe-mode.marker` with the title executable's path, size and modification time, and removes it when the run returns. If the process is killed, the next start of that same executable runs Safe Mode once and says so in the banner (`the previous run ... ended without a clean exit`). A rebuilt or updated title has a different identity, so an old marker is cleared and the launch is normal. The write is atomic (a temporary file in the same folder, synced, then renamed over the marker), and a truncated or corrupt marker is treated as absent and cleared, never as a crash.
+
+### How to run it
+
+- In a shell, from the `Larp` folder:
+  ```powershell
+  & bin\larp.exe run "<game_exe>" --execute --safe
+  # or the stricter one:
+  & bin\larp.exe run "<game_exe>" --execute --safe-strict
+  ```
+- With the launchers: **`6-Play-Safe-Mode.bat`** runs normally first and, if that exits non-zero, runs once more with `LARP_SAFE_MODE=1`. It prints both log paths.
+- From any launcher or script, set `LARP_SAFE_MODE=1` (or `LARP_SAFE_STRICT=1`) before `larp.exe run`.
+
+Every override, its reason, and the budgets and console in effect are printed at the top of the run and written to `logs\play.log`, starting with `SAFE MODE`. If the title still crashes in Safe Mode, the log and the crash address are what to report:
+
+1. Attach `logs\play.log` (or `bin\larp.exe zip-logs`), including the `SAFE MODE` lines.
+2. Say whether it was `--safe` or `--safe-strict`, and whether the normal start crashed differently.
+3. From `data\<title id>\crashes.log`, include the `#0` line with the `+0x...` offset (see section 3 below).
+
+---
+
 ## 2. Detailed Fixes for Common Errors
 
 ### A. Device removed (`0x887A0005`) or device hung (`0x887A0006`)
@@ -221,7 +269,7 @@ If you hit this breakpoint with another signature, attach the archive from `bin\
 - **Pipelines That Were Compiled Before Hitch on First Use Again (Suspect Warm Manifest):**
   - The start skips pipelines whose compiled file is already on disk using `warm-manifest-v1.bin` in `cache\pipelines\blobs-...\` (or under `LARP_PIPELINE_CACHE_DIR`). It is rebuilt by itself for a new larp build, driver, D3D12 runtime, replacement shaders, translation setting, or any other `LARP_`/`VKD3D_` setting except runtime-only ones (`LARP_LOG`, `LARP_PRELOAD*`, `LARP_KEEP_*`, `LARP_QUAD_PREWARM`, ...), and an entry whose file is missing is compiled as usual. If you still suspect it, close larp and delete just `warm-manifest-v1.bin` (the next start translates every listed pipeline once and writes it again), or run once with `LARP_WARM_MANIFEST=verify` and look for `pipeline warm manifest: an entry names another blob` in `play.log`. `LARP_WARM_MANIFEST=0` turns it off. Do not delete the rest of `cache\` for this.
 - **Stuck in First-Person View After an Update:**
-  - It's a saved setting, not your save file: press **F7** to toggle it back, or set `first_person = off` in `data\7952987A\settings.ini` (F10 → Picture → *First-person view* also shows its state). An accidental F7 press is the usual cause.
+  - It's a saved setting, not your save file: press **F7** (or use the in-game camera prompt) to toggle it back, or set `first_person = off` in `data\7952987A\settings.ini` (F10 → Picture → *First-person view* also shows its state). An accidental F7 press is the usual cause.
 - **Pixelated / Blocky Shadows (Worse Above 1080p):**
   - Try in order: in-game RT Local Shadows on **Low**, `series-s.cmd` (its shadow setup differs), and F10 *Texture detail* at full. If the blocks appear only while pipelines are still compiling at launch and clear after a minute, that's pipeline warm-up, not settings. Still blocky afterwards? Attach `zip-logs` — we need the first `refused`/`dropped` lines.
   - **NVIDIA sun-shadow workaround (e.g. RTX 3080 Ti, Series X & S):** if coarse square shadow blocks persist on sunlit surfaces, set `directional_screen_space_shadow_quality = 0`, `rt_directional_shadows = low`, and `shadow_soft_shadows = low` in `data\7952987A\settings.ini`.

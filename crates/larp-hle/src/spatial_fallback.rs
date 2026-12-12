@@ -6,12 +6,13 @@
 //! the title's initializer returns 0, leaving `manager+0x52C == 0` and running
 //! completely silent.
 //!
-//! Fast path: calls the original initializer untouched and returns immediately
-//! on non-zero return (zero overhead and zero behavior change on working
-//! setups).
+//! A successful default initialization clears any previous warning streak and
+//! logs the first success; repeated successes are coalesced into a count
+//! summary at most every 30 seconds, without probing the endpoint. There is
+//! no per-frame work and no change to the title's COM or stream behavior.
 //!
 //! Failure path (`ret == 0`):
-//! 1. Probes the failed `IMMDevice` to emit one structured `tracing::warn!`
+//! 1. Probes the failed `IMMDevice` and reports changes or periodic counts,
 //!    naming the failing read-only COM step and `HRESULT` when
 //!    `Activate(ISpatialAudioClient)`, `GetSupportedAudioObjectFormatEnumerator`,
 //!    `GetCount`, `GetFormat(0)`, or `IsAudioObjectFormatSupported` fails, or
@@ -27,7 +28,9 @@
 
 use std::cmp::Reverse;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Instant;
 
 /// Signature of the title's spatial audio initializer (`0x1E7_F580` on 1.0.2.1).
 ///
@@ -43,6 +46,107 @@ pub type SpatialInitFn =
 
 static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 static FORCE_STEREO_ADDR: AtomicUsize = AtomicUsize::new(0);
+
+const SPATIAL_INIT_SUCCESS_SUMMARY_INTERVAL_MS: usize = 30_000;
+
+#[derive(Debug, PartialEq, Eq)]
+enum SpatialInitSuccessLogAction {
+    First,
+    Suppressed,
+    Summary { suppressed: usize },
+}
+
+/// Coalesces repeated successful callbacks into one summary per interval.
+/// The first success remains visible immediately; subsequent callbacks only
+/// update counters without formatting or emitting a log event.
+struct SpatialInitSuccessLogLimiter {
+    seen: AtomicBool,
+    suppressed: AtomicUsize,
+    last_summary_ms: AtomicUsize,
+}
+
+impl SpatialInitSuccessLogLimiter {
+    const fn new() -> Self {
+        Self {
+            seen: AtomicBool::new(false),
+            suppressed: AtomicUsize::new(0),
+            last_summary_ms: AtomicUsize::new(0),
+        }
+    }
+
+    fn record(&self, elapsed_ms: usize) -> SpatialInitSuccessLogAction {
+        if !self.seen.swap(true, Ordering::AcqRel) {
+            return SpatialInitSuccessLogAction::First;
+        }
+
+        let mut suppressed = self.suppressed.load(Ordering::Relaxed);
+        while suppressed != usize::MAX {
+            match self.suppressed.compare_exchange_weak(
+                suppressed,
+                suppressed + 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => suppressed = actual,
+            }
+        }
+
+        let mut last_summary_ms = self.last_summary_ms.load(Ordering::Relaxed);
+        loop {
+            if elapsed_ms.saturating_sub(last_summary_ms) < SPATIAL_INIT_SUCCESS_SUMMARY_INTERVAL_MS
+            {
+                return SpatialInitSuccessLogAction::Suppressed;
+            }
+
+            match self.last_summary_ms.compare_exchange_weak(
+                last_summary_ms,
+                elapsed_ms,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    let suppressed = self.suppressed.swap(0, Ordering::AcqRel);
+                    return SpatialInitSuccessLogAction::Summary { suppressed };
+                }
+                Err(actual) => last_summary_ms = actual,
+            }
+        }
+    }
+}
+
+static SPATIAL_INIT_SUCCESS_LOG_LIMITER: SpatialInitSuccessLogLimiter =
+    SpatialInitSuccessLogLimiter::new();
+static SPATIAL_INIT_SUCCESS_LOG_EPOCH: OnceLock<Instant> = OnceLock::new();
+
+fn log_spatial_init_success(
+    ret: u32,
+    headphones: u32,
+    device_changed: u32,
+    force_stereo: Option<u8>,
+) {
+    let elapsed_ms = SPATIAL_INIT_SUCCESS_LOG_EPOCH
+        .get_or_init(Instant::now)
+        .elapsed()
+        .as_millis()
+        .min(usize::MAX as u128) as usize;
+
+    match SPATIAL_INIT_SUCCESS_LOG_LIMITER.record(elapsed_ms) {
+        SpatialInitSuccessLogAction::First => tracing::info!(
+            ret = format_args!("{ret:#x}"),
+            headphones,
+            device_changed,
+            force_stereo = ?force_stereo,
+            "audio: spatial init succeeded on the title's endpoint (no fallback)"
+        ),
+        SpatialInitSuccessLogAction::Suppressed => {}
+        SpatialInitSuccessLogAction::Summary { suppressed } => tracing::info!(
+            successes_since_report = suppressed,
+            interval_secs = SPATIAL_INIT_SUCCESS_SUMMARY_INTERVAL_MS / 1_000,
+            "audio: spatial init continues succeeding on the title's endpoint (no fallback)"
+        ),
+    }
+}
 
 /// Installs the detour for [`larp_game::hooks::SpatialAudioInit`] before any
 /// title thread runs.
@@ -170,6 +274,11 @@ where
     ret
 }
 
+/// The title returns success in the low byte of EAX; preserve that ABI check.
+fn spatial_init_succeeded(ret: u32) -> bool {
+    ret & 0xFF != 0
+}
+
 unsafe extern "system" fn hook_spatial_init(
     this: *mut c_void,
     device: *mut c_void,
@@ -188,7 +297,13 @@ unsafe extern "system" fn hook_spatial_init(
     // Fast path (99% of users): run the title's initializer untouched.
     // SAFETY: forwarding the title's exact arguments to the original function.
     let ret = unsafe { orig(this, device, headphones, device_changed, config) };
-    if ret & 0xFF != 0 {
+    #[cfg(windows)]
+    let ret = win_probe::DEFAULT_WARNINGS.finish_init(ret);
+    if spatial_init_succeeded(ret) {
+        let force_stereo_ptr = FORCE_STEREO_ADDR.load(Ordering::Acquire) as *const u8;
+        // SAFETY: the title's own flag byte in its mapped image, or null.
+        let force_stereo = (!force_stereo_ptr.is_null()).then(|| unsafe { force_stereo_ptr.read_volatile() });
+        log_spatial_init_success(ret, headphones, device_changed, force_stereo);
         return ret;
     }
 
@@ -199,7 +314,7 @@ unsafe extern "system" fn hook_spatial_init(
             // SAFETY: inside the title's audio init call with valid arguments.
             unsafe { recover_spatial_init(orig, this, device, headphones, device_changed, config) }
         })) {
-            Ok(recovered) => recovered,
+            Ok(recovered) => win_probe::DEFAULT_WARNINGS.finish_init(recovered),
             Err(_) => {
                 tracing::warn!("audio: panic during spatial audio fallback recovery");
                 0
@@ -260,7 +375,9 @@ impl SpatialStep {
 mod win_probe {
     use std::ffi::c_void;
     use std::mem::ManuallyDrop;
+    use std::sync::{Mutex, OnceLock};
     use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
 
     use windows::Win32::Foundation::PROPERTYKEY;
     use windows::Win32::Media::Audio::{
@@ -289,7 +406,7 @@ mod win_probe {
         pid: 0,
     };
 
-    #[derive(Debug, Clone, Copy)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     struct MixFormatInfo {
         channels: u16,
         sample_rate: u32,
@@ -297,12 +414,85 @@ mod win_probe {
         format_tag: u16,
     }
 
+    #[derive(Clone, PartialEq, Eq)]
     struct DeviceProbe {
         id: Option<String>,
         friendly_name: Option<String>,
         form_factor: Option<u32>,
         mix_format: Option<MixFormatInfo>,
         spatial: SpatialStep,
+    }
+
+    struct LastWarning {
+        probe: DeviceProbe,
+        emitted_at: Instant,
+        pending: u32,
+    }
+
+    #[derive(Default)]
+    pub(super) struct FailureWarnings(OnceLock<Mutex<Option<LastWarning>>>);
+
+    pub(super) static DEFAULT_WARNINGS: FailureWarnings = FailureWarnings(OnceLock::new());
+
+    impl FailureWarnings {
+        fn count(&self, probe: &DeviceProbe, now: Instant) -> Option<u32> {
+            let state = self.0.get_or_init(Mutex::default);
+            let mut state = state.lock().unwrap_or_else(|err| err.into_inner());
+            if let Some(last) = state.as_mut()
+                && last.probe == *probe
+            {
+                last.pending = last.pending.saturating_add(1);
+                if now.saturating_duration_since(last.emitted_at) < Duration::from_secs(30) {
+                    return None;
+                }
+                last.emitted_at = now;
+                return Some(std::mem::take(&mut last.pending));
+            }
+            *state = Some(LastWarning {
+                probe: probe.clone(),
+                emitted_at: now,
+                pending: 0,
+            });
+            Some(1)
+        }
+
+        pub(super) fn finish_init(&self, result: u32) -> u32 {
+            if result & 0xFF != 0
+                && let Some(state) = self.0.get()
+            {
+                state.lock().unwrap_or_else(|err| err.into_inner()).take();
+            }
+            result
+        }
+    }
+
+    fn warn_default_failure(probe: &DeviceProbe) {
+        let Some(attempts) = DEFAULT_WARNINGS.count(probe, Instant::now()) else {
+            return;
+        };
+        let (failing_step, hr, fmt_count) = probe.spatial.summary();
+        let mix_desc = match probe.mix_format {
+            Some(m) => format!(
+                "{}ch {}Hz {}bit tag=0x{:04x}",
+                m.channels, m.sample_rate, m.bits_per_sample, m.format_tag
+            ),
+            None => "unavailable".to_string(),
+        };
+        let hr_desc = match hr {
+            Some(code) => format!("0x{code:08x}"),
+            None => "unavailable".to_string(),
+        };
+        tracing::warn!(
+            endpoint = probe.friendly_name.as_deref().unwrap_or("<unknown>"),
+            endpoint_id = probe.id.as_deref().unwrap_or("<unknown>"),
+            form_factor = ?probe.form_factor,
+            mix_format = %mix_desc,
+            failing_step,
+            hresult = %hr_desc,
+            spatial_formats = fmt_count,
+            attempts_since_report = attempts,
+            "audio: spatial init failed on default endpoint"
+        );
     }
 
     /// Probes an `IMMDevice` for diagnostics and spatial capability.
@@ -429,28 +619,7 @@ mod win_probe {
             let borrowed: ManuallyDrop<IMMDevice> =
                 ManuallyDrop::new(unsafe { IMMDevice::from_raw(device) });
             let probe = unsafe { probe_device(&borrowed) };
-            let (failing_step, hr, fmt_count) = probe.spatial.summary();
-            let mix_desc = match probe.mix_format {
-                Some(m) => format!(
-                    "{}ch {}Hz {}bit tag=0x{:04x}",
-                    m.channels, m.sample_rate, m.bits_per_sample, m.format_tag
-                ),
-                None => "unavailable".to_string(),
-            };
-            let hr_desc = match hr {
-                Some(code) => format!("0x{code:08x}"),
-                None => "unavailable".to_string(),
-            };
-            tracing::warn!(
-                endpoint = probe.friendly_name.as_deref().unwrap_or("<unknown>"),
-                endpoint_id = probe.id.as_deref().unwrap_or("<unknown>"),
-                form_factor = ?probe.form_factor,
-                mix_format = %mix_desc,
-                failing_step,
-                hresult = %hr_desc,
-                spatial_formats = fmt_count,
-                "audio: spatial init failed on default endpoint"
-            );
+            warn_default_failure(&probe);
 
             // (b) Same-device stereo retry if ISpatialAudioClient itself works.
             if probe.spatial.ready() {
@@ -554,6 +723,58 @@ mod win_probe {
 
         0
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn counts_identical_warnings_and_reports_changed_probes_immediately() {
+            let warnings = FailureWarnings::default();
+            let start = Instant::now();
+            let mut probe = DeviceProbe {
+                id: Some("headset".into()),
+                friendly_name: None,
+                form_factor: None,
+                mix_format: None,
+                spatial: SpatialStep::PostFormatStage { format_count: 1 },
+            };
+            assert_eq!(warnings.count(&probe, start), Some(1));
+            let before = start + Duration::from_secs(29);
+            for _ in 0..99 {
+                assert_eq!(warnings.count(&probe, before), None);
+            }
+            let next = start + Duration::from_secs(30);
+            assert_eq!(warnings.count(&probe, next), Some(100));
+            assert_eq!(warnings.count(&probe, next), None);
+            let later = next + Duration::from_secs(60);
+            assert_eq!(warnings.count(&probe, later), Some(2));
+            probe.id = Some("speakers".into());
+            assert_eq!(warnings.count(&probe, later), Some(1));
+            probe.spatial = SpatialStep::ActivateFailed(1);
+            assert_eq!(warnings.count(&probe, later), Some(1));
+            probe.spatial = SpatialStep::ActivateFailed(2);
+            assert_eq!(warnings.count(&probe, later), Some(1));
+            probe.mix_format = Some(MixFormatInfo {
+                channels: 2,
+                sample_rate: 48000,
+                bits_per_sample: 32,
+                format_tag: 3,
+            });
+            assert_eq!(warnings.count(&probe, later), Some(1));
+            assert_eq!(warnings.finish_init(0x100), 0x100);
+            assert_eq!(warnings.count(&probe, later), None);
+            assert_eq!(warnings.finish_init(0x101), 0x101);
+            assert_eq!(warnings.count(&probe, later), Some(1));
+        }
+
+        #[test]
+        fn successful_default_init_does_not_create_warning_state() {
+            let warnings = FailureWarnings::default();
+            assert_eq!(warnings.finish_init(1), 1);
+            assert!(warnings.0.get().is_none());
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -562,6 +783,53 @@ use win_probe::recover_spatial_init;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spatial_init_success_log_keeps_first_and_coalesces_repeats() {
+        let limiter = SpatialInitSuccessLogLimiter::new();
+
+        assert_eq!(limiter.record(0), SpatialInitSuccessLogAction::First);
+        assert_eq!(limiter.record(1), SpatialInitSuccessLogAction::Suppressed);
+        assert_eq!(
+            limiter.record(29_999),
+            SpatialInitSuccessLogAction::Suppressed
+        );
+        assert_eq!(
+            limiter.record(30_000),
+            SpatialInitSuccessLogAction::Summary { suppressed: 3 }
+        );
+        assert_eq!(
+            limiter.record(30_001),
+            SpatialInitSuccessLogAction::Suppressed
+        );
+        assert_eq!(
+            limiter.record(60_000),
+            SpatialInitSuccessLogAction::Summary { suppressed: 2 }
+        );
+    }
+
+    #[test]
+    fn spatial_init_success_log_handles_elapsed_time_regression() {
+        let limiter = SpatialInitSuccessLogLimiter::new();
+
+        assert_eq!(limiter.record(10_000), SpatialInitSuccessLogAction::First);
+        assert_eq!(
+            limiter.record(9_000),
+            SpatialInitSuccessLogAction::Suppressed
+        );
+        assert_eq!(
+            limiter.record(40_000),
+            SpatialInitSuccessLogAction::Summary { suppressed: 2 }
+        );
+    }
+
+    #[test]
+    fn spatial_init_success_uses_only_the_low_return_byte() {
+        assert!(!spatial_init_succeeded(0));
+        assert!(!spatial_init_succeeded(0x100));
+        assert!(spatial_init_succeeded(1));
+        assert!(spatial_init_succeeded(0x101));
+    }
 
     fn cand(
         index: usize,

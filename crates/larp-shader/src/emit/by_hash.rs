@@ -21,7 +21,7 @@
 //! - Rules by the program's own hash ([`Rule`], [`WHOLE`], [`IDLE_LDS_READS`], and the
 //!   lowering lists [`ALIKE`], [`HALF_WAVE_LDS`], [`BATCHED_LANE_READS`], [`COUNTED_VIEWS`],
 //!   [`CHOSEN_SAMPLERS`], [`OWN_BARRIERS`], [`ORDERED_VIEWS`], [`EXCHANGED_ADDS`],
-//!   [`STRIPPED_GONE`]): a
+//!   [`BOUNDED_SCALAR_READS`], [`ROUNDED_POINT_SAMPLES`], [`STRIPPED_GONE`]): a
 //!   form chosen for the program in `emit`, or a lowering detail ([`rule`], [`idle_lds_reads`],
 //!   [`lowering`], [`stripped_gone`]: the lists' analyses are general, the lists say for which
 //!   programs they are on). The key is the hash a program is known by ([`hash`]): the first 16 hex digits of the BLAKE3 of
@@ -324,6 +324,21 @@ const ORDERED_VIEWS: &[u64] = include!("by_hash/ordered_views.rs");
 /// the driver refuses: with the entries.
 const EXCHANGED_ADDS: &[u64] = include!("by_hash/exchanged_adds.rs");
 
+/// Programs whose scalar buffer reads (`s_buffer_load_dword*`) of a table's SRV at an offset
+/// the code computes must stop at the title's view (`Lower::smem`): each such entry is taken
+/// as a slot alone (`HostShader::slot_views`), so the host binds a raw view with the title's
+/// bounds and D3D12 gives zero past it, as the console's range check does. Elsewhere the
+/// entry may be served from the whole-heap view (`BYTES_IN_HEAP`), which keeps the view's
+/// start but not its end. What the program reads past its view: with the entries.
+const BOUNDED_SCALAR_READS: &[u64] = include!("by_hash/bounded_scalar_reads.rs");
+
+/// Programs whose point samples through an immediate sampler that rounds (truncation bit clear)
+/// move their coordinates up by 1/512 of a texel, half the 1/256 grid read back on PC RDNA2 (the
+/// console's own is not measured), so the host reads the texel that grid rounds to at an edge
+/// (`lower`, `point_rounds`). Each entry's comment says which samples read at texel edges and
+/// what reading the texel before them breaks.
+const ROUNDED_POINT_SAMPLES: &[u64] = include!("by_hash/rounded_point_samples.rs");
+
 /// The lowering details switched on for one program. The default switches nothing on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Lowering {
@@ -343,13 +358,34 @@ pub(super) struct Lowering {
     pub ordered_views: bool,
     /// [`EXCHANGED_ADDS`].
     pub exchanged_adds: bool,
+    /// [`BOUNDED_SCALAR_READS`].
+    pub bounded_scalar_reads: bool,
+    /// [`ROUNDED_POINT_SAMPLES`].
+    pub rounded_points: bool,
     /// Table view containing a scalar unsigned UAV: user-data index and table dword.
     pub uint_buffer: Option<(u8, u32)>,
 }
 
 /// The lowering details of the program in `c`.
 pub(super) fn lowering(c: &Container) -> Lowering {
+    #[cfg(test)]
+    if let Some(l) = TEST_LOWERING.get() {
+        return l;
+    }
     lowering_of(hash(c))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What [`lowering`] gives every program on this thread instead ([`set_test_lowering`]).
+    static TEST_LOWERING: std::cell::Cell<Option<Lowering>> = const { std::cell::Cell::new(None) };
+}
+
+/// Makes [`lowering`] give `l` for every program on this thread (None: by hash again); returns
+/// what held before.
+#[cfg(test)]
+pub(super) fn set_test_lowering(l: Option<Lowering>) -> Option<Lowering> {
+    TEST_LOWERING.replace(l)
 }
 
 fn lowering_of(h: u64) -> Lowering {
@@ -362,6 +398,8 @@ fn lowering_of(h: u64) -> Lowering {
         own_barriers: OWN_BARRIERS.iter().find(|e| e.0 == h).map(|e| e.1),
         ordered_views: ORDERED_VIEWS.contains(&h),
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
+        bounded_scalar_reads: BOUNDED_SCALAR_READS.contains(&h),
+        rounded_points: ROUNDED_POINT_SAMPLES.contains(&h),
         // The shadow and raster classifiers access packed tile flags through R32_UINT.
         uint_buffer: matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272)
             .then_some((4, 480)),
@@ -380,6 +418,8 @@ thread_local! {
             own_barriers: None,
             ordered_views: false,
             exchanged_adds: false,
+            bounded_scalar_reads: false,
+            rounded_points: false,
             uint_buffer: None,
         }) };
 }
@@ -437,6 +477,15 @@ pub(super) fn rule(c: &Container) -> Option<Rule> {
 }
 
 fn rule_of(h: u64) -> Option<Rule> {
+    rule_for_host(h, super::host_nvidia())
+}
+
+fn rule_for_host(h: u64, nvidia: bool) -> Option<Rule> {
+    // CS_ShadowRenderTiledCascadesAlphaCB chooses a filter for the whole console wave.
+    // On NVIDIA keep both halves in that decision when targeting 32-lane waves.
+    if h == 0x922e_1d0e_e1e1_9a85 && nvidia {
+        return Some(Rule::LanePairs);
+    }
     WHOLE.iter().find(|e| e.0 == h).map(|e| e.1)
 }
 
@@ -510,14 +559,44 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     let h = hash(&c);
     let program = super::translated_program(&c).ok();
     let r = rules(&c);
-    rules_digest(
-        h,
-        program.as_ref(),
-        r,
-        super::host_uses_wave32(),
-        #[cfg(test)]
-        None,
-    )
+    let may_retry_wave32 = super::lower::host_runs_wave64() && !super::host_uses_wave32();
+    host_rules_digest(h, program.as_ref(), r, may_retry_wave32)
+}
+
+/// [`rules_digest`] on this host. `may_retry_wave32`: the host's widest waves are 64 lanes
+/// and it runs waves of 32 too (AMD RDNA), so `translate` may translate a program once more
+/// with the forms for 32 lanes (`lower::with_forced_wave32`). The rules and scoped sources
+/// that retry runs through (the 32-lane CODE rules, `own_bits.rs`, `bitcode/pairs.rs`) are
+/// then in the digest as well, or an edit to them alone would serve the retried programs a
+/// translation made before it. The digest is the host's own wherever the two agree.
+fn host_rules_digest(
+    h: u64,
+    program: Option<&crate::native::NativeProgram>,
+    r: Rules,
+    may_retry_wave32: bool,
+) -> [u8; 32] {
+    let digest = |host_wave32: bool| {
+        rules_digest(
+            h,
+            program,
+            r,
+            host_wave32,
+            #[cfg(test)]
+            None,
+        )
+    };
+    let own = digest(super::host_uses_wave32());
+    if !may_retry_wave32 {
+        return own;
+    }
+    let forced = super::lower::with_forced_wave32(|| digest(true));
+    if forced == own {
+        return own;
+    }
+    let mut both = blake3::Hasher::new();
+    both.update(&own);
+    both.update(&forced);
+    *both.finalize().as_bytes()
 }
 
 fn rules_digest(
@@ -614,7 +693,8 @@ fn rules_digest_with_scoped(
     let l = lowering_of(h);
     if l != Lowering::default() {
         let Lowering {
-            alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds, uint_buffer,
+            alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
+            bounded_scalar_reads, rounded_points, uint_buffer,
         } = l;
         push_tag!(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -633,6 +713,16 @@ fn rules_digest_with_scoped(
             f.u64(8);
             f.u64(u64::from(user_data));
             f.u32(dword);
+        }
+        // Only when on, so that the digest of every program the list does not name stays
+        // as it was.
+        if bounded_scalar_reads {
+            f.u64(9);
+        }
+        // (likewise only when on; its own marker, so a program on one list never
+        // digests as a program on the other)
+        if rounded_points {
+            f.u64(10);
         }
         any = true;
     }
@@ -731,6 +821,7 @@ impl Feed {
                 self.u64(2);
                 self.u8(n);
             }
+            Reg::ModeIeee => self.u64(3),
         }
     }
 
@@ -751,6 +842,17 @@ impl Feed {
 mod tests {
     use super::*;
 
+    /// Each program [`ROUNDED_POINT_SAMPLES`] names gets the move in its lowering details, and
+    /// a program it does not name does not.
+    #[test]
+    fn rounded_point_samples_reach_the_lowering() {
+        assert!(!ROUNDED_POINT_SAMPLES.is_empty());
+        for &h in ROUNDED_POINT_SAMPLES {
+            assert!(lowering_of(h).rounded_points, "{h:016x}");
+        }
+        assert!(!lowering_of(0).rounded_points);
+    }
+
     /// Each program once per table: of a hash [`TABLE`], [`WHOLE`] or [`OWN_BARRIERS`] names
     /// twice only the first entry would be read, and a list that names one twice holds a copy
     /// meant for another program. ([`CODE`] may hold several stretches of one program's code.)
@@ -758,7 +860,7 @@ mod tests {
     /// depend on the order.
     #[test]
     fn tables_name_each_program_once() {
-        let tables: [(&str, Vec<u64>); 12] = [
+        let tables: [(&str, Vec<u64>); 14] = [
             ("TABLE", TABLE.iter().map(|e| e.0).collect()),
             ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
             ("OWN_BARRIERS", OWN_BARRIERS.iter().map(|e| e.0).collect()),
@@ -770,6 +872,8 @@ mod tests {
             ("CHOSEN_SAMPLERS", CHOSEN_SAMPLERS.to_vec()),
             ("ORDERED_VIEWS", ORDERED_VIEWS.to_vec()),
             ("EXCHANGED_ADDS", EXCHANGED_ADDS.to_vec()),
+            ("BOUNDED_SCALAR_READS", BOUNDED_SCALAR_READS.to_vec()),
+            ("ROUNDED_POINT_SAMPLES", ROUNDED_POINT_SAMPLES.to_vec()),
             ("STRIPPED_GONE", STRIPPED_GONE.to_vec()),
         ];
         for (name, table) in tables {
@@ -790,7 +894,7 @@ mod tests {
         let aux = crate::aux_sources();
         assert!(!core.is_empty());
         assert_eq!(scoped.len(), 8);
-        assert_eq!(aux.len(), 5);
+        assert_eq!(aux.len(), 6);
         for s in scoped {
             assert!(!core.contains(s), "scoped source leaked into core sources");
             assert!(!aux.contains(s), "scoped source overlapped aux sources");
@@ -811,6 +915,27 @@ mod tests {
             io: crate::native::StageIo::Cs(crate::native::ComputeIo { rsrc2: 0, threads }),
             code: 0xBF81_0000u32.to_le_bytes().to_vec(),
         }
+    }
+
+    /// On a host of 64-lane waves that may retry a program with the forms for 32 lanes
+    /// (AMD RDNA), the scoped sources that retry runs (`own_bits.rs` for a wave64 CS of
+    /// more than 32 threads) reach the program's digest; without the retry, as before.
+    #[test]
+    fn retry_with_wave32_forms_keys_what_the_retry_runs() {
+        const UNLISTED: u64 = 0xDEAD_BEEF_CAFE_0002;
+        let p = cs_program(true, [64, 1, 1]);
+        let own = host_rules_digest(UNLISTED, Some(&p), Rules::default(), false);
+        assert_eq!(own, NO_RULES, "a wave64 host alone runs no 32-lane forms for it");
+        let retried = host_rules_digest(UNLISTED, Some(&p), Rules::default(), true);
+        assert_ne!(retried, own, "the retry runs own_bits.rs, which must reach the key");
+        let forced = rules_digest(UNLISTED, Some(&p), Rules::default(), true, None);
+        assert_ne!(retried, forced, "both forms are keyed, not only the retry's");
+        // A program the 32-lane forms treat the same keeps its digest.
+        let small = cs_program(true, [32, 1, 1]);
+        assert_eq!(
+            host_rules_digest(UNLISTED, Some(&small), Rules::default(), true),
+            host_rules_digest(UNLISTED, Some(&small), Rules::default(), false)
+        );
     }
 
     #[test]
@@ -1071,6 +1196,7 @@ mod tests {
             .chain(CHOSEN_SAMPLERS.iter().copied())
             .chain(ORDERED_VIEWS.iter().copied())
             .chain(EXCHANGED_ADDS.iter().copied())
+            .chain(ROUNDED_POINT_SAMPLES.iter().copied())
             .chain(STRIPPED_GONE.iter().copied())
             .chain([0x9991e29feaa26e3e, 0x67353810417f6c19, 0x4e9b58cc637d9272])
             .chain(super::super::sites::table_hashes())
@@ -1100,17 +1226,24 @@ mod tests {
         }
         rows.clear();
     }
+
+    /// The decoration blur's two programs, and no other, read their table's SRV with bounds.
+    #[test]
+    fn bounded_scalar_reads_name_the_decoration_blur_only() {
+        for h in [0xfd67_a8f1_ed9d_bd52, 0x99c7_7b68_6a2d_332c] {
+            let on = Lowering { bounded_scalar_reads: true, ..Lowering::default() };
+            assert_eq!(lowering_of(h), on, "{h:016x}");
+        }
+        assert!(!lowering_of(0xfd67_a8f1_ed9d_bd53).bounded_scalar_reads);
+        assert_eq!(BOUNDED_SCALAR_READS.len(), 2);
+    }
 }
 
 #[cfg(test)]
 mod tiled_shadow_tests {
-    use super::stripped_gone_of;
+    use super::{Rule, rule_for_host, stripped_gone_of};
 
-    /// The nine tiled shadow programs this test names: a stripped form of any of them keeps its
-    /// marks. On a 32-lane host three (`d7db57731ada919b`, `b4b0427232707598`,
-    /// `abd7a22106898c66`) take lane pairs first (`Rule::LanePairs` in `WHOLE`), so for them a
-    /// stripped form, and the whole stall guard in it, runs only if lane pairs refuse the
-    /// program.
+    /// Keep the stripped forms' marks even for programs that try lane pairs first.
     const SHADOWS: [u64; 9] = [
         0xd7db57731ada919b,
         0xb4b0427232707598,
@@ -1122,6 +1255,16 @@ mod tiled_shadow_tests {
         0x922e1d0ee1e19a85,
         0xbe6ce5d849d51127,
     ];
+
+    #[test]
+    fn cascades_alpha_pairs_on_nvidia_only() {
+        let alpha = 0x922e_1d0e_e1e1_9a85;
+        assert_eq!(rule_for_host(alpha, true), Some(Rule::LanePairs));
+        assert_eq!(rule_for_host(alpha, false), None);
+        for h in SHADOWS.into_iter().filter(|&h| h != alpha) {
+            assert_eq!(rule_for_host(h, true), rule_for_host(h, false));
+        }
+    }
 
     #[test]
     fn every_shadow_program_is_stripped_gone() {

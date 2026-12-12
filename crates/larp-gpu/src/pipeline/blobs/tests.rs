@@ -493,6 +493,20 @@ fn pipeline_blobs_switch_turns_off_only_on_zero_or_off() {
     assert!(!blobs_switch(Some("OFF")));
 }
 
+#[test]
+fn prepare_host_skips_vkd3d_app_cache_when_blobs_are_off() {
+    assert_eq!(vkd3d_app_cache_config(true, true, false, ""), None);
+    assert_eq!(vkd3d_app_cache_config(true, true, false, "no_descriptor_heap"), None);
+    assert_eq!(vkd3d_app_cache_config(false, true, true, ""), None);
+    assert_eq!(vkd3d_app_cache_config(true, false, true, ""), None);
+    assert_eq!(vkd3d_app_cache_config(true, true, true, ""), Some(APP_CACHE.to_owned()));
+    assert_eq!(
+        vkd3d_app_cache_config(true, true, true, "no_descriptor_heap"),
+        Some(format!("no_descriptor_heap,{APP_CACHE}"))
+    );
+    assert_eq!(vkd3d_app_cache_config(true, true, true, "no_descriptor_heap,pipeline_library_app_cache"), None);
+}
+
 /// The only user of [`in_play`] among the tests, so no other test writes
 /// these counters.
 #[test]
@@ -518,4 +532,20 @@ fn in_play_splits_creations_from_their_blob_and_compiled() {
     driver.request(&store, BLOB_A, false);
     driver.assert_calls(&[Call::Accepted(BLOB_A)]);
     assert_eq!(in_play_counts(), (from_blob, compiled));
+}
+
+/// Pins a blob's name on disk, root signature and static sampler places
+/// included: a change renames every cached pipeline, compiled once more.
+#[test]
+fn a_blob_name_is_its_parts_hashed() {
+    let root = b"serialized root signature";
+    let places = [
+        b"sampler places".as_slice(),
+        &3u32.to_le_bytes(),
+        &0u32.to_le_bytes(),
+    ]
+    .concat();
+    let places = super::super::samplers::Places::of(places);
+    let name = name("compute", root, &places, &[b"dxil"], "state");
+    assert_eq!(name, "d614f05c94c4ccf8a59f1f9ebd83b4e8");
 }

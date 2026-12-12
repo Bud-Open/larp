@@ -48,19 +48,61 @@ CRASH_MARKERS = (
     "unhandled exception",
     "title main thread panicked",
     "panicked",
+    # larp-hle's abort and terminate: the CRT's abort exits with 3, which is no crash code.
+    "title: aborts",
+    "title: calls terminate",
+    "title: passed an invalid parameter",
+    # larp-hle's SIGABRT handler: the only line an abort inside a host DLL leaves, as stderr text.
+    "host abort (",
+    # larp ending the process itself, with no exit line: larp-hle's host_gpu_failed (TerminateProcess), and the
+    # `abort` (a fail-fast, no SIGABRT) of larp-loader's trapped unimplemented import and larp-hle's
+    # hook_return_lost. Each writes this line to stderr.
+    "larp: host gpu failure:",
+    "larp: unimplemented import ",
+    "(its return address is lost); ending",
 )
 DEVICE_REMOVED_MARKERS = (
     "device removed",
+    # larp-gpu's other wordings, whose reason may carry none of the codes below (DXGI_ERROR_DEVICE_RESET,
+    # DXGI_ERROR_DRIVER_INTERNAL_ERROR): the removal context, and a removal found while views were made.
+    "device removal:",
+    "host device: removed",
     "dxgi_error_device_removed",
     "0x887a0005",
     "0x887a0006",
+    # DXGI_ERROR_DEVICE_REMOVED and DXGI_ERROR_DEVICE_HUNG as signed exit codes (0x887A0004 is UNSUPPORTED).
     "-2005270523",
-    "-2005270524",
+    "-2005270522",
 )
-CRASH_EXIT_CODES = frozenset((-1073740791, -1073741819, -2147483645, -1073740940))
-DEVICE_REMOVED_EXIT_CODES = frozenset((-2005270523, -2005270524))
+# NTSTATUS codes a process ends with when an exception kills it, as signed exit codes: the fatal exceptions
+# larp-loader's crash handler reports (crash.rs `FATAL`): access violation 0xC0000005, illegal instruction
+# 0xC000001D, privileged instruction 0xC0000096, integer divide by zero 0xC0000094, stack overflow 0xC00000FD,
+# breakpoint 0x80000003; and the fail-fast 0xC0000409 and heap corruption 0xC0000374.
+CRASH_EXIT_CODES = frozenset((
+    -1073741819,
+    -1073741795,
+    -1073741674,
+    -1073741676,
+    -1073741571,
+    -2147483645,
+    -1073740791,
+    -1073740940,
+))
+DEVICE_REMOVED_EXIT_CODES = frozenset((-2005270523, -2005270522))
 STALE_SECONDS = 24 * 60 * 60
 
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+_CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7a3\uf900-\ufaff]")
+_CYRILLIC_WORD_RE = re.compile(r"[А-Яа-яЁё]{3,}")
+# larp-gpu names the adapter it made its device on: "... adapter adapter=AMD Radeon RX 7600 vendor=0x1002 ...".
+_ADAPTER_RE = re.compile(r"host device: selected high-performance adapter adapter=(.+?) vendor=0x")
+# larp-gpu's summary line for the card the host device ended up on, on every path (host.rs card_line):
+# "gpu            <name> (vendor 0x10de, device 0x2d19), driver 32.0.15.9144 (NVIDIA 591.44), ...", or
+# "..., driver version not given by the system, ...".
+_CARD_RE = re.compile(r"^gpu {12}(.+?) \(vendor 0x[0-9a-fA-F]+, device 0x[0-9a-fA-F]+\), (driver [^,]*)", re.MULTILINE)
+# host.rs say_card's None path: larp does not know its card, and says so instead of naming one.
+_CARD_UNKNOWN_RE = re.compile(r"^gpu {12}the adapter of the host device is not named by the system", re.MULTILINE)
+_CARD_DRIVER_RE = re.compile(r"^driver (\d+(?:\.\d+){3})(?: \(NVIDIA (\d+\.\d+)\))?$")
 _LEVEL_RE = re.compile(r"(?:^|\s)(INFO|WARN|WARNING|ERROR|DEBUG|TRACE)(?=\s|$)", re.IGNORECASE | re.MULTILINE)
 _KNOWN_LINES = (
     "fps,",
@@ -102,7 +144,35 @@ def read_text(path: Path) -> str:
     try:
         return data.decode("utf-8")
     except UnicodeDecodeError:
-        # cmd.exe redirects the log in the console code page, not UTF-8.
+        # cmd.exe redirects the log in the console code page, not UTF-8. The code page is unknown, and the
+        # candidates are not interchangeable: a wrong single-byte decode mojibakes the [советник] advisor tag
+        # (cp1251 text read as cp1252), making its quoted device-removed code read as a real removal. Order:
+        # the exact Russian tag in a cp1251 decode first (a DBCS decode could eat the "]" as a trail byte);
+        # then strict cp932/cp936/cp949, accepted only with at least two CJK characters, no private-use
+        # characters, and most of them not embedded in a Latin word (a Western accent paired with its next
+        # letter reads as a CJK character inside that word; first wins when several strictly decode, which
+        # no byte-only rule can always separate, and the ASCII log structure survives either way); then a
+        # cp1251 decode holding a Cyrillic word of 3+ letters (Western accents read as isolated single
+        # Cyrillic letters under cp1251, so they fall through); cp1252 last, as before.
+        cp1251 = data.decode("cp1251", errors="replace")
+        if "[советник]" in cp1251.lower():
+            return cp1251
+        for encoding in ("cp932", "cp936", "cp949"):
+            try:
+                decoded = data.decode(encoding)
+            except UnicodeDecodeError:
+                continue
+            cjk_at = [match.start() for match in _CJK_RE.finditer(decoded)]
+            embedded = sum(
+                1 for at in cjk_at
+                if (at > 0 and decoded[at - 1].isascii() and decoded[at - 1].isalpha())
+                or (at + 1 < len(decoded) and decoded[at + 1].isascii() and decoded[at + 1].isalpha())
+            )
+            if (len(cjk_at) >= 2 and embedded * 2 < len(cjk_at)
+                    and not any("\ue000" <= ch <= "\uf8ff" for ch in decoded)):
+                return decoded
+        if _CYRILLIC_WORD_RE.search(cp1251):
+            return cp1251
         return data.decode("cp1252", errors="replace")
 
 
@@ -115,7 +185,9 @@ def _hostname() -> str | None:
 
 # The rest of a path: everything up to the end of the line, a quote, or the next command-line option: a word
 # that starts with "-" or "--" and holds no "/" or "\", so a folder named "-b" inside a path does not end it.
-_PATH_END = r"""(?:[^"'\r\n](?!\s+--?[A-Za-z][^\s\\/=]*(?:[\s=]|$)))*[^"'\r\n]?"""
+# An apostrophe followed by a letter or digit is part of a name (C:\Users\O'Brien, D:\Bob's Games), not a quote.
+_PATH_CHAR = r"""(?:[^"'\r\n]|'(?=\w))"""
+_PATH_END = rf"""(?:{_PATH_CHAR}(?!\s+--?[A-Za-z][^\s\\/=]*(?:[\s=]|$)))*{_PATH_CHAR}?"""
 
 
 def redact(text: str, *, redact_ip: bool = True) -> str:
@@ -219,28 +291,48 @@ def _gpu_info() -> tuple[str | None, str | None]:
     return None, None
 
 
-def _cpu_name() -> str | None:
-    """Return the real processor name; platform.processor() is generic on Windows."""
+def _single_cim_gpu(cards: object) -> tuple[str | None, str | None]:
+    if not isinstance(cards, list) or len(cards) != 1 or not isinstance(cards[0], dict):
+        return None, None
+    name, version = cards[0].get("Name"), cards[0].get("DriverVersion")
+    if not isinstance(name, str) or not name.strip():
+        return None, None
+    if not isinstance(version, str) or not re.fullmatch(r"[0-9]+(?:\.[0-9]+)+", version):
+        version = None
+    return name.strip(), version
+
+
+def _host_hardware() -> tuple[str | None, str | None, str | None]:
+    gpu, driver = _gpu_info()
+    query = "[string](Get-CimInstance Win32_Processor | Select-Object -First 1 -ExpandProperty Name)"
+    probe_gpu = sys.platform == "win32" and not gpu
+    if probe_gpu:
+        query += (
+            "; ConvertTo-Json -Compress -InputObject @(Get-CimInstance Win32_VideoController"
+            r" | Where-Object { $_.PNPDeviceID -like 'PCI\*' -and $_.ConfigManagerErrorCode -eq 0 }"
+            " | Select-Object Name,DriverVersion)"
+        )
+    cpu = None
     try:
         proc = subprocess.run(
-            [
-                "powershell", "-NoProfile", "-NonInteractive", "-Command",
-                "(Get-CimInstance Win32_Processor | Select-Object -First 1 -ExpandProperty Name)",
-            ],
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", query],
             capture_output=True,
             text=True,
             timeout=8,
             check=False,
         )
-        if proc.returncode == 0 and proc.stdout.strip():
-            return proc.stdout.strip().splitlines()[0].strip()
-    except (OSError, subprocess.SubprocessError):
+        if proc.returncode == 0:
+            first, _, rest = proc.stdout.partition("\n")
+            cpu = first.strip()
+            if probe_gpu and rest.strip():
+                gpu, driver = _single_cim_gpu(json.loads(rest))
+    except (OSError, subprocess.SubprocessError, ValueError):
         pass
-    return platform.processor() or None
+    return cpu or platform.processor() or None, gpu, driver
 
 
 def host_info() -> dict:
-    gpu, driver = _gpu_info()
+    cpu, gpu, driver = _host_hardware()
     windows_build = None
     try:
         windows_build = platform.version()
@@ -249,12 +341,38 @@ def host_info() -> dict:
     return {
         "gpu": gpu,
         "driver": driver,
-        "cpu": _cpu_name(),
+        "cpu": cpu,
         "ram_bytes": _windows_ram_bytes(),
         "os": platform.platform(),
         "windows_build": windows_build,
         "python": platform.python_version(),
     }
+
+
+def _card_driver(text: str) -> str | None:
+    """The driver version of larp's gpu line: NVIDIA's public number when it gives one, else DXGI's own; None when
+    the system gave none."""
+    m = _CARD_DRIVER_RE.match(text.strip())
+    return (m.group(2) or m.group(1)) if m else None
+
+
+def _with_log_adapter(host: dict, adapter: str | None, card: tuple[str | None, str | None] | None = None) -> dict:
+    """The GPU larp ran on, from its log, over what nvidia-smi names: nvidia-smi knows no AMD or Intel card,
+    and names its first GPU, which need not be larp's. larp's gpu line names the card and its driver on every
+    path, the default-adapter fallback included; without it (older logs), the adapter trace names the card and
+    nvidia-smi's driver version is kept only for that same GPU. The "adapter is not named" path is the sentinel
+    card (None, None) -- a truthy tuple, so it lands here and clears both fields instead of keeping nvidia-smi's."""
+    if card:
+        host = dict(host)
+        host["gpu"], host["driver"] = card
+        return host
+    if not adapter:
+        return host
+    host = dict(host)
+    if (host.get("gpu") or "").strip().lower() != adapter.lower():
+        host["driver"] = None
+    host["gpu"] = adapter
+    return host
 
 
 def load_summary(path: Path) -> tuple[dict | None, str | None]:
@@ -338,20 +456,141 @@ def parse_csv_text(text: str):
     return None, intervals, times
 
 
+# A physical line starting a new known log line (after ANSI has been stripped): a timestamped tracing line, a
+# gpu line, a PowerShell native-command decoration or error block, an advisor line, or a bare level word.
+_NEW_LOG_LINE_RE = re.compile(
+    r"(?:\d{4}-\d\d-\d\dT|\S+\.exe[ \t]+:[ \t]+|\+ (?:CategoryInfo|FullyQualifiedErrorId)|At line:"
+    r"|\[(?:advisor|asesor|советник)\]|\s*(?:INFO|WARN|WARNING|ERROR|DEBUG|TRACE)(?=\s|$)|gpu {12})"
+)
+# Card/adapter structure a continuation chunk can carry, whatever its length.
+_CARD_CONTINUATION_MARKERS = (
+    ", driver", "driver ", "(vendor", "vendor 0x", "vendor=0x", ", device", "device 0x", "device=", "vram_mb=",
+)
+
+
+def _is_gpu_or_adapter_line(line: str) -> bool:
+    # The adapter phrase itself can be split by the wrap, before "adapter=" appears.
+    return (line.startswith("gpu            ") or "host device:" in line
+            or "selected high-performance adapter adapter=" in line)
+
+
+_GPU_WORD_ENDINGS = frozenset({
+    "adapter", "amd", "arc", "device", "driver", "geforce", "gpu", "gtx", "high-performance", "host", "intel",
+    "laptop", "nvidia", "performance", "radeon", "rx", "rtx", "selected", "ti", "vendor", "xt",
+})
+
+
+def _join_needs_space(previous: str, physical: str) -> bool:
+    """Whether a wrapped join lost the space between the chunks (a word wrap), versus a hard break inside a word.
+
+    Tee-Object's own break keeps every character, so a space adjacent to the break survives on one side and this
+    never fires for it. A word wrap consumes the breaking space: after ", driver" punctuation a space is owed,
+    a number followed by a word owed one, and a letter boundary owed one when the previous chunk ends a whole
+    word (a known ending, a contraction like "PC's", or a chunk shorter than the 79 floor that a full-width
+    break cannot produce). A break inside a word or number (letter+lowercase, digit+digit) gets none.
+    """
+    if not previous or not physical or previous[-1].isspace() or physical[0].isspace():
+        return False
+    before, after = previous[-1], physical[0]
+    if before in ",;:":
+        return after.isalnum()
+    if before.isdigit() and after.isalpha():
+        return True
+    if previous.endswith("'s") and after.isalnum():
+        return True
+    if after == "(" and before.isalnum():
+        match = re.search(r"[A-Za-z][A-Za-z-]*$", previous)
+        return bool(match and (match.group(0).lower() in _GPU_WORD_ENDINGS or len(previous) < 79))
+    if before.isalpha() and after.isalnum():
+        match = re.search(r"[A-Za-z][A-Za-z-]*$", previous)
+        if not match:
+            return False
+        return match.group(0).lower() in _GPU_WORD_ENDINGS or len(previous) < 79
+    return False
+
+
+def _gpu_or_adapter_complete(line: str) -> bool:
+    if line.startswith("gpu            "):
+        if _CARD_UNKNOWN_RE.search(line):
+            return True
+        match = _CARD_RE.search(line)
+        return bool(match and (
+            _card_driver(match.group(2)) is not None
+            or match.group(2).strip().startswith("driver version not given")
+        ))
+    return bool(_ADAPTER_RE.search(line))
+
+
+def _rejoin_wrapped_lines(text: str) -> list[str]:
+    """Undo Tee-Object's breaks in ANSI-stripped log text, for the gpu/adapter lines only.
+
+    PowerShell's `2>&1 | Tee-Object` breaks a line at the console width without adding anything, so a card or
+    adapter line wrapped at 120 or 80 columns splits the name from its vendor/driver and the single-line regexes
+    lose it. A chunk joins the previous gpu/adapter logical line when it does not start a new known log line
+    and any of: the previous physical line was 79+ visible characters (queue_timing's floor), the chunk carries
+    a card/adapter fragment (", driver", "vendor 0x", ...), or the logical line is not complete yet (a word
+    wrap can end a chunk short of 79 with neither). splitlines() also normalizes CR-only endings to LF, which
+    the multiline card regex needs. Joining is per logical line, before last-wins selection.
+    """
+    logical: list[str] = []
+    previous = ""
+    for physical in text.splitlines():
+        if (logical and physical.strip() and not _NEW_LOG_LINE_RE.match(physical)
+                and _is_gpu_or_adapter_line(logical[-1])
+                and (len(previous) >= 79
+                     or not _gpu_or_adapter_complete(logical[-1])
+                     or any(marker in physical for marker in _CARD_CONTINUATION_MARKERS))):
+            if _join_needs_space(previous, physical):
+                logical[-1] += " "
+            logical[-1] += physical
+        else:
+            logical.append(physical)
+        previous = physical
+    return logical
+
+
 def parse_log_text(text: str) -> dict:
-    lower = text.lower()
-    recognized = bool(_LEVEL_RE.search(text)) or any(line in lower for line in _KNOWN_LINES)
+    # The startup advisor prints a possible GPU error code in the user's language before the title runs.
+    tag = r"\[(?:advisor|asesor|советник)\] "
+    # Windows PowerShell 5.1 wraps the first stderr message and repeats an excerpt in CategoryInfo.
+    native = r"\S+\.exe[ \t]+:[ \t]+"
+    record = (rf"(?:\r?\n(?:(?!{native})[^\r\n]+\r?\n)*?"
+              r"[ \t]+\+ fullyqualifiederrorid[ \t]*:[ \t]*nativecommanderror\b[^\n]*)?")
+    lower = re.sub(rf"(?m)^(?:{native}{tag}[^\n]*{record}|{tag}[^\n]*)", "", text.lower())
+    recognized = bool(_LEVEL_RE.search(lower)) or any(line in lower for line in _KNOWN_LINES)
     crash = [marker for marker in CRASH_MARKERS if marker in lower]
     device = [marker for marker in DEVICE_REMOVED_MARKERS if marker in lower]
     exit_code = None
-    match = re.search(r"title exited with(?: code)?\s+(-?\d+)", lower)
-    if match:
-        exit_code = int(match.group(1))
+    # larp logs the title's exit as a tracing field: "title: exits code=-1073741819 from=..." from the CRT's exit,
+    # "title: terminates the process code=3221225477 ..." from TerminateProcess (a u32 there). Colours between
+    # the field's name, "=" and its value are taken out first. "title exited with N" is the older wording.
+    plain = _ANSI_RE.sub("", lower)
+    matches = re.findall(
+        r"title: (?:exits|terminates the process) code=(-?\d+)|title exited with(?: code)?\s+(-?\d+)", plain
+    )
+    if matches:
+        exit_code = int("".join(matches[-1]))
+        if 2**31 <= exit_code < 2**32:
+            # The same NTSTATUS as the signed codes below, e.g. 0xC0000005.
+            exit_code -= 2**32
         if exit_code in CRASH_EXIT_CODES:
             crash.append(str(exit_code))
         if exit_code in DEVICE_REMOVED_EXIT_CODES:
             device.append(str(exit_code))
+    plain_text = _ANSI_RE.sub("", text)
+    joined = "\n".join(_rejoin_wrapped_lines(plain_text))
+    adapters = _ADAPTER_RE.findall(joined)
+    card_matches = list(_CARD_RE.finditer(joined))
+    unknown_matches = list(_CARD_UNKNOWN_RE.finditer(joined))
+    card = None
+    if card_matches:
+        card = (card_matches[-1].group(1).strip(), _card_driver(card_matches[-1].group(2)))
+    if unknown_matches and (not card_matches or unknown_matches[-1].start() > card_matches[-1].start()):
+        # say_card's not-named path: an explicit "card unknown" sentinel, last gpu line wins as above.
+        card = (None, None)
     return {
+        "adapter": adapters[-1].strip() if adapters else None,
+        "card": card,
         "recognized": recognized,
         "crash": bool(crash),
         "crash_matched": crash,
@@ -368,7 +607,7 @@ def _percentile(ordered: list[float], p: float) -> float:
 
 
 def _effective_seconds(summary: dict, csv_seconds: float | None) -> tuple[float | None, bool]:
-    """Use the summary's duration when it is usable, else the CSV span.
+    """Use the duration covered by both the summary and the available CSV.
 
     Measurement scripts before the PresentMon v2 column fix can write
     ``seconds: 0`` even when the capture is complete.  The CSV is the
@@ -376,6 +615,8 @@ def _effective_seconds(summary: dict, csv_seconds: float | None) -> tuple[float 
     """
     seconds = _finite_float(summary.get("seconds"))
     if seconds is not None and seconds > 0:
+        if csv_seconds is not None and csv_seconds > 0:
+            return min(seconds, csv_seconds), False
         return seconds, False
     if csv_seconds is not None and csv_seconds > 0:
         return csv_seconds, True
@@ -418,15 +659,35 @@ def compute_metrics(summary: dict, intervals: list[float]) -> dict:
         "busy_threads": _vram_value(summary.get("busy_threads")),
     }
     if intervals:
-        ordered = sorted(intervals)
-        for key, p in (("median_ms", 50.0), ("p95_ms", 95.0), ("p99_ms", 99.0)):
-            if metrics[key] is None:
-                metrics[key] = round(_percentile(ordered, p), 3)
+        # The measurement summary normally already contains these values.
+        # Sorting a large interval list just to discard the result adds O(n log n)
+        # work and a full temporary list to the report step.
+        percentile_keys = ("median_ms", "p95_ms", "p99_ms")
+        ordered = sorted(intervals) if any(metrics[key] is None for key in percentile_keys) else None
+        if ordered is not None:
+            for key, p in (("median_ms", 50.0), ("p95_ms", 95.0), ("p99_ms", 99.0)):
+                if metrics[key] is None:
+                    metrics[key] = round(_percentile(ordered, p), 3)
         if metrics["max_ms"] is None:
-            metrics["max_ms"] = round(ordered[-1], 3)
-        for threshold, key in ((250, "frames_over_250ms"), (500, "frames_over_500ms"), (1000, "frames_over_1000ms")):
-            if metrics[key] is None:
-                metrics[key] = sum(1 for value in ordered if value > threshold)
+            maximum = ordered[-1] if ordered is not None else max(intervals)
+            metrics["max_ms"] = round(maximum, 3)
+
+        missing_thresholds = [
+            (threshold, key)
+            for threshold, key in (
+                (250, "frames_over_250ms"),
+                (500, "frames_over_500ms"),
+                (1000, "frames_over_1000ms"),
+            )
+            if metrics[key] is None
+        ]
+        if missing_thresholds:
+            counts = {key: 0 for _, key in missing_thresholds}
+            for value in intervals:
+                for threshold, key in missing_thresholds:
+                    if value > threshold:
+                        counts[key] += 1
+            metrics.update(counts)
         if metrics["fps"] is None:
             metrics["fps"] = round(1000.0 * len(intervals) / sum(intervals), 2)
     return metrics
@@ -614,7 +875,7 @@ def build_report(
         "status": status,
         "exit_code": EXIT_FOR_STATUS[status],
         "identity": identity,
-        "host": host_info(),
+        "host": _with_log_adapter(host_info(), log_signals.get("adapter"), log_signals.get("card")),
         "capture": {
             "valid": summary.get("valid") is True,
             "reason": _text_or_none(summary.get("reason")),
@@ -805,11 +1066,14 @@ def _run(argv: list[str]) -> int:
     summary = summary or {}
 
     intervals: list[float] = []
+    times: list[float] = []
     csv_seconds: float | None = None
     csv_error = None
     if csv_path.is_file():
         try:
             csv_error, intervals, times = parse_csv_text(read_text(csv_path))
+        except csv.Error:
+            csv_error = "csv_malformed"
         except OSError:
             csv_error = "csv_unreadable"
         if len(times) >= 2:

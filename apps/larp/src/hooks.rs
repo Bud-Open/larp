@@ -2,7 +2,134 @@
 //! the build is `larp_game::hooks`, the detours are the loader's, and
 //! what a hook learns goes to the graphics side.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+
+static FENCE_WAIT_ORIG: AtomicUsize = AtomicUsize::new(0);
+static DEFAULT_COMPARE: AtomicUsize = AtomicUsize::new(0);
+static FALLBACKS: AtomicU64 = AtomicU64::new(0);
+static FAST_HITS: AtomicU64 = AtomicU64::new(0);
+static SPIN_HITS: AtomicU64 = AtomicU64::new(0);
+static WAKE_HITS: AtomicU64 = AtomicU64::new(0);
+static TIMEOUT_HITS: AtomicU64 = AtomicU64::new(0);
+static TIMEOUTS: AtomicU64 = AtomicU64::new(0);
+
+/// Installs the native fence wait on the supported retail build unless disabled via LARP_OPT_FENCE_WAIT=0.
+pub fn fence_wait(blake3_hex: &str, base: usize) {
+    if !larp_hle::opt_fence_wait() {
+        return;
+    }
+    let Some(hook) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.fence_wait) else {
+        tracing::debug!("hook: fence wait is unavailable for this build");
+        return;
+    };
+    DEFAULT_COMPARE.store(base + hook.default_compare, Ordering::Relaxed);
+    let f = hook.wait;
+    // SAFETY: this build's entry and signature are known, and the title
+    // has not started yet.
+    match unsafe {
+        larp_loader::detour(
+            base + f.rva, f.entry, f.rip_relative, fence_wait_detour as *const () as usize, &FENCE_WAIT_ORIG,
+        )
+    } {
+        Ok(()) => tracing::info!("hook: installed title fence wait"),
+        Err(error) => tracing::warn!(%error, "hook: could not install title fence wait"),
+    }
+}
+
+#[repr(C)]
+struct FenceDesc {
+    context: usize,
+    compare: usize,
+}
+
+/// Safety-net `WaitOnAddress` timeout in `fence_wait_detour`. `fence::set()`
+/// wakes waiters immediately via `WakeByAddressAll`, so this ceiling only
+/// bounds recovery from an unexpected missed wake; 25 ms avoids 1 ms OS timer
+/// wakeups on every 16-35 ms GPU-bound frame.
+const FENCE_WAIT_TIMEOUT_MS: u32 = 25;
+
+fn fence_reached(observed: u64, expected: u64) -> bool {
+    observed.wrapping_sub(expected) & 0x0080_0000_0000_0000 == 0
+}
+
+extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *const FenceDesc, mode: u8) {
+    let fallback = || {
+        FALLBACKS.fetch_add(1, Ordering::Relaxed);
+        type Original = extern "system" fn(*const c_void, u64, *const FenceDesc, u8);
+        // SAFETY: the installed detour saved the original with this ABI.
+        let original: Original = unsafe { std::mem::transmute(FENCE_WAIT_ORIG.load(Ordering::Acquire)) };
+        original(obj, expected, desc, mode);
+    };
+    if obj.is_null() || desc.is_null() {
+        return fallback();
+    }
+    // SAFETY: the title passes a live descriptor for this call.
+    let desc = unsafe { &*desc };
+    if desc.context != 0 || desc.compare != DEFAULT_COMPARE.load(Ordering::Relaxed) {
+        return fallback();
+    }
+    type Address = extern "system" fn(*const c_void) -> u64;
+    // SAFETY: the title's live fence object has an address method at slot 12.
+    let get_address: Address = unsafe {
+        let vtable = *obj.cast::<*const usize>();
+        std::mem::transmute(*vtable.add(0x60 / size_of::<usize>()))
+    };
+    let addr = get_address(obj);
+    if addr == 0 || addr & 7 != 0 {
+        return fallback();
+    }
+    // SAFETY: the fence owns this aligned qword throughout the call.
+    let value = unsafe { &*(addr as *const AtomicU64) };
+    let mut observed = value.load(Ordering::Acquire);
+    if observed == u64::MAX {
+        return fallback();
+    }
+    if fence_reached(observed, expected) {
+        FAST_HITS.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    for _ in 0..64 {
+        std::hint::spin_loop();
+        observed = value.load(Ordering::Acquire);
+        if observed == u64::MAX {
+            return fallback();
+        }
+        if fence_reached(observed, expected) {
+            SPIN_HITS.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+    }
+    loop {
+        // SAFETY: `addr` is an aligned live fence qword and `observed` is a local u64.
+        let woken = unsafe {
+            larp_hle::wait_on_address(addr as *const c_void, (&raw const observed).cast(), 8, FENCE_WAIT_TIMEOUT_MS)
+        };
+        observed = value.load(Ordering::Acquire);
+        if observed == u64::MAX {
+            return fallback();
+        }
+        if fence_reached(observed, expected) {
+            let hit = if woken { &WAKE_HITS } else { &TIMEOUT_HITS };
+            let hits = hit.fetch_add(1, Ordering::Relaxed) + 1;
+            if hits == 1 || (hits >= 64 && hits.is_power_of_two()) || hits.is_multiple_of(4096) {
+                tracing::info!(
+                    fast_hits = FAST_HITS.load(Ordering::Relaxed),
+                    spin_hits = SPIN_HITS.load(Ordering::Relaxed),
+                    wake_hits = WAKE_HITS.load(Ordering::Relaxed),
+                    timeout_hits = TIMEOUT_HITS.load(Ordering::Relaxed),
+                    timeouts = TIMEOUTS.load(Ordering::Relaxed),
+                    fallbacks = FALLBACKS.load(Ordering::Relaxed),
+                    "hook: title fence wait counters"
+                );
+            }
+            return;
+        }
+        if !woken {
+            TIMEOUTS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
 
 /// Patches the title's constant buffer uploads in the image at `base` to
 /// allocate on 256 bytes of the transient pool, if it is a build we have
@@ -41,19 +168,26 @@ pub fn constant_uploads(blake3_hex: &str, base: usize) {
 
 /// Whether the title is in its mode without an audio output, as the last
 /// [`audio_output_mode`] saw it.
-static AUDIO_NO_OUTPUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static AUDIO_NO_OUTPUT: AtomicBool = AtomicBool::new(false);
+
+fn should_report_audio_change(last: &AtomicBool, no_output: bool, ending: bool) -> bool {
+    let was = last.swap(no_output, Ordering::Relaxed);
+    was != no_output && !ending
+}
 
 /// Entered at `aud_engine_set_no_output_q(engine, on)`: says when the title
 /// gives up on an audio output, and when it has one again after that.
 unsafe extern "C" fn audio_output_mode(regs: *mut larp_loader::callhook::Regs) {
     // SAFETY: the thunk passes its saved registers.
     let on = unsafe { (*regs).rdx } & 0xFF != 0;
-    let was = AUDIO_NO_OUTPUT.swap(on, Ordering::Relaxed);
-    if on && !was {
+    if !should_report_audio_change(&AUDIO_NO_OUTPUT, on, larp_hle::modules::lifecycle::title_ending()) {
+        return;
+    }
+    if on {
         tracing::warn!(
             "audio: the title found no audio output it could use and runs without sound (it may stay silent until the playback device changes or the game restarts)"
         );
-    } else if !on && was {
+    } else {
         tracing::info!("audio: the title has an output again");
     }
 }
@@ -339,15 +473,43 @@ mod ui_pool_tests {
         assert_eq!(ui_pool_bytes_for_layout((7680, 2160), (5120, 1440)), 188 << 20);
         assert_eq!(ui_pool_bytes_for_layout((3840, 2160), (5120, 1440)), 124 << 20);
     }
+
+    #[test]
+    fn ui_pool_for_3840x1200_keeps_the_authored_and_virtual_hud_layouts() {
+        assert_eq!(ui_pool_bytes_for(3840, 1200), 102 << 20);
+        assert_eq!(ui_pool_bytes_for_layout((6912, 2160), (3840, 1200)), 154 << 20);
+    }
+}
+
+#[cfg(test)]
+mod alias_pool_tests {
+    use super::ALIAS_PAGES;
+
+    #[test]
+    fn alias_pool_count_survives_the_titles_32_bit_shift() {
+        // The page allocation does `mov ecx, count; shl ecx, 16` and then
+        // asks for `(bytes + 0xFFFF) >> 16` pages: the count must come back.
+        let bytes = ALIAS_PAGES.checked_mul(1 << 16).expect("count fits the title's 32-bit bytes");
+        assert_eq!((u64::from(bytes) + 0xFFFF) >> 16, u64::from(ALIAS_PAGES));
+        // The most bytes of aliased resources at one step seen on Series X
+        // at 3840x2160 with every quality option at ultra (#4585).
+        assert!(u64::from(ALIAS_PAGES) << 16 >= 0x975D_0000);
+    }
 }
 
 /// The write-combined heap's size given to the title in place of the
 /// console's: the most its allocator's u32 offsets hold, on the heap's
 /// 2 MiB pages.
 const WC_HEAP: u64 = 0xF000_0000;
-/// The alias pool's pages given to the title in place of the console's
-/// (2 GiB): the title turns the count into bytes in 32 bits.
-const ALIAS_PAGES: u32 = 0x8000;
+/// The alias pool's pages given to the title in place of the console's:
+/// the most the title's count holds, since its page allocation turns the
+/// count into bytes with a 32-bit `shl 16` (4 GiB less one page). The
+/// pages are a reserved section never committed (`larp_hle`
+/// `alias_pool_pages`), so the count costs addresses, not memory. 2 GiB
+/// was not enough for Series X at 3840x2160 with every quality option at
+/// ultra: the placer (`+0x2473E20`) wanted 0x975D0000 bytes and broke at
+/// `+0x2473E88` on every start (#4585).
+const ALIAS_PAGES: u32 = 0xFFFF;
 
 /// `xmem_extheap_alloc_vfn` and `xmem_extheap_free_vfn` as they were.
 static WC_HEAP_ALLOC: AtomicUsize = AtomicUsize::new(0);
@@ -657,7 +819,123 @@ pub fn range_allocator(blake3_hex: &str, base: usize) {
 
 #[cfg(test)]
 mod range_allocator_tests {
-    use super::RETAIL_BUILD;
+    use super::{ALLOCATOR_LOCK, ALLOCATOR_LOCK_OBJECT, ALLOCATOR_UNLOCK, RANGE_LOGGED, RETAIL_BUILD, SLOT_ENSURE_ORIGINAL, slot_ensure_locked};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    static LOCKED: AtomicBool = AtomicBool::new(false);
+    static LOCK_TIMEOUT: AtomicBool = AtomicBool::new(false);
+    static ENTERED: AtomicBool = AtomicBool::new(false);
+    static CONTENDED: AtomicBool = AtomicBool::new(false);
+    static UNLOCKED_ENTRY: AtomicBool = AtomicBool::new(false);
+    static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+    static OVERLAPS: AtomicUsize = AtomicUsize::new(0);
+    static SLOT_VALUE: AtomicUsize = AtomicUsize::new(0);
+    static LOCK_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static LOCK_ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
+    static UNLOCK_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    struct RestoreCallbacks {
+        original: usize,
+        lock: usize,
+        unlock: usize,
+        object: usize,
+        logged: bool,
+    }
+
+    impl Drop for RestoreCallbacks {
+        fn drop(&mut self) {
+            SLOT_ENSURE_ORIGINAL.store(self.original, Ordering::Release);
+            ALLOCATOR_LOCK.store(self.lock, Ordering::Release);
+            ALLOCATOR_UNLOCK.store(self.unlock, Ordering::Release);
+            ALLOCATOR_LOCK_OBJECT.store(self.object, Ordering::Release);
+            RANGE_LOGGED.store(self.logged, Ordering::Release);
+        }
+    }
+
+    unsafe extern "system" fn test_lock(_: usize) {
+        LOCK_ATTEMPTS.fetch_add(1, Ordering::SeqCst);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        while LOCKED.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+            if std::time::Instant::now() >= deadline {
+                LOCK_TIMEOUT.store(true, Ordering::Relaxed);
+                return;
+            }
+            std::thread::yield_now();
+        }
+        LOCK_CALLS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    unsafe extern "system" fn test_unlock(_: usize) {
+        UNLOCK_CALLS.fetch_add(1, Ordering::Relaxed);
+        LOCKED.store(false, Ordering::Release);
+    }
+
+    unsafe extern "system" fn test_slot_ensure(_: usize, size: u32, slot: usize) -> usize {
+        if !LOCKED.load(Ordering::Acquire) {
+            UNLOCKED_ENTRY.store(true, Ordering::Relaxed);
+        }
+        if ACTIVE.fetch_add(1, Ordering::SeqCst) != 0 {
+            OVERLAPS.fetch_add(1, Ordering::SeqCst);
+        }
+        ENTERED.store(true, Ordering::Release);
+        let old = SLOT_VALUE.load(Ordering::Relaxed);
+        // Keep the first call inside the original until the second worker
+        // has reached the lock callback, so this is actual lock contention.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        while old == 0 && LOCK_ATTEMPTS.load(Ordering::SeqCst) < 2 && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        if old == 0 && LOCK_ATTEMPTS.load(Ordering::SeqCst) >= 2 {
+            CONTENDED.store(true, Ordering::Relaxed);
+        }
+        SLOT_VALUE.store(old + size as usize, Ordering::Relaxed);
+        ACTIVE.fetch_sub(1, Ordering::SeqCst);
+        slot
+    }
+
+    #[test]
+    fn two_workers_updating_one_slot_enter_the_original_one_at_a_time() {
+        LOCKED.store(false, Ordering::Relaxed);
+        LOCK_TIMEOUT.store(false, Ordering::Relaxed);
+        ENTERED.store(false, Ordering::Relaxed);
+        CONTENDED.store(false, Ordering::Relaxed);
+        UNLOCKED_ENTRY.store(false, Ordering::Relaxed);
+        ACTIVE.store(0, Ordering::Relaxed);
+        OVERLAPS.store(0, Ordering::Relaxed);
+        SLOT_VALUE.store(0, Ordering::Relaxed);
+        LOCK_CALLS.store(0, Ordering::Relaxed);
+        LOCK_ATTEMPTS.store(0, Ordering::Relaxed);
+        UNLOCK_CALLS.store(0, Ordering::Relaxed);
+        let _restore = RestoreCallbacks {
+            original: SLOT_ENSURE_ORIGINAL.swap(test_slot_ensure as usize, Ordering::AcqRel),
+            lock: ALLOCATOR_LOCK.swap(test_lock as usize, Ordering::AcqRel),
+            unlock: ALLOCATOR_UNLOCK.swap(test_unlock as usize, Ordering::AcqRel),
+            object: ALLOCATOR_LOCK_OBJECT.swap(1, Ordering::AcqRel),
+            logged: RANGE_LOGGED.swap(true, Ordering::AcqRel),
+        };
+
+        let (first, second, did_enter) = std::thread::scope(|scope| {
+            let first = scope.spawn(|| unsafe { slot_ensure_locked(1, 1, 7) });
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+            while !ENTERED.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+            let did_enter = ENTERED.load(Ordering::Acquire);
+            let second = did_enter.then(|| scope.spawn(|| unsafe { slot_ensure_locked(1, 1, 7) }));
+            (first.join(), second.map(|worker| worker.join()), did_enter)
+        });
+        assert!(did_enter, "first worker did not reach the original");
+        assert_eq!(first.unwrap(), 7);
+        assert_eq!(second.unwrap().unwrap(), 7);
+        assert_eq!(LOCK_CALLS.load(Ordering::Relaxed), 2);
+        assert_eq!(LOCK_ATTEMPTS.load(Ordering::Relaxed), 2);
+        assert_eq!(UNLOCK_CALLS.load(Ordering::Relaxed), 2);
+        assert!(!LOCK_TIMEOUT.load(Ordering::Relaxed));
+        assert!(CONTENDED.load(Ordering::Relaxed));
+        assert!(!UNLOCKED_ENTRY.load(Ordering::Relaxed));
+        assert_eq!(OVERLAPS.load(Ordering::Relaxed), 0);
+        assert_eq!(SLOT_VALUE.load(Ordering::Relaxed), 2);
+    }
 
     fn range_allocator() -> larp_game::hooks::RangeAllocator {
         larp_game::hooks::hooks(RETAIL_BUILD).and_then(|h| h.range_allocator).expect("the build's entry")
@@ -1193,12 +1471,13 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
     result
 }
 
-/// In a build that is a profiler's client: detours the title's call of a
-/// render phase in the image at `base`, if it is a build we have it for,
-/// so the zones of the card's time are grouped by the phase whose work
-/// they are. Call before the title runs.
+/// In a build that is a profiler's client or when `LARP_CARD_TIMES=1` sums
+/// GPU time by render phase: detours the title's call of a render phase in
+/// the image at `base`, if it is a build we have it for, so the zones of
+/// the card's time are grouped by the phase whose work they are. Call
+/// before the title runs.
 pub fn render_phases(blake3_hex: &str, base: usize) {
-    if !larp_tracy::ON {
+    if !larp_hle::cardzones::on() {
         return;
     }
     const WITHOUT: &str = "the zones of the card's time are not grouped by the title's phases";
@@ -1267,12 +1546,20 @@ pub fn render_phases_create(blake3_hex: &str, base: usize) {
 /// `frame_game_state_ingame_tick_q` as it was.
 static INGAME_TICK: AtomicUsize = AtomicUsize::new(0);
 
-/// In place of `frame_game_state_ingame_tick_q(state)`: the function,
-/// between the driver's sleep with the start of a frame's simulation and
-/// that simulation's end (`larp_gpu::reflex`).
+/// In place of `frame_game_state_ingame_tick_q(state)`: the driver's Anti-Lag
+/// 2 update just before the tick reads the pad (`larp_gpu::antilag`), then
+/// the driver's sleep with the start of a frame's simulation and that
+/// simulation's end (`larp_gpu::reflex`).
+///
+/// Anti-Lag 2 goes first, as the SDK asks for its `Update` immediately
+/// before the input is read. The two are never on together on one card (a
+/// card has NVAPI's driver or AMD's, not both), but the order stays fixed
+/// for the day one does.
 extern "system" fn ingame_ticking(state: usize) -> usize {
     // SAFETY: the function as it was; its caller passes the state alone.
     let original: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(INGAME_TICK.load(Ordering::Acquire)) };
+    #[cfg(windows)]
+    larp_hle::antilag::tick_start();
     larp_hle::reflex::tick_begin();
     let result = original(state);
     larp_hle::reflex::tick_end();
@@ -2181,8 +2468,8 @@ pub fn view_pool_free(blake3_hex: &str, base: usize) {
 
 /// In place of `tex_stream_band_from_thresholds(d2, thresholds, n, scale)`:
 /// the title's band (`larp_game::hooks` `Hooks::stream_band` has its
-/// rule), less the levels the texture detail asks for
-/// (`larp_hle::cardmem::texture_drop`), at least 0.
+/// rule), less the levels the texture detail or the streaming pressure asks
+/// for (`larp_hle::cardmem::band_drop`), at least 0.
 ///
 /// The title asks for a texture's levels by band, one mip level a band, 3
 /// the finest, from its distance against thresholds four times apart (two
@@ -2207,7 +2494,9 @@ extern "system" fn stream_band(d2: f32, thresholds: *const f32, n: u32, scale: f
         thresholds.iter().position(|&t| t > x).unwrap_or(n as usize)
     };
     let band = 3u32.saturating_sub(i as u32);
-    band.saturating_sub(larp_hle::cardmem::texture_drop())
+    // The player's texture detail, or the streaming pressure's thinning by
+    // distance where that asks for more (`larp_hle::cardmem::band_drop`).
+    band.saturating_sub(larp_hle::cardmem::band_drop(band))
 }
 
 /// Replaces the title's band choice of streamed textures in the image at
@@ -2921,7 +3210,37 @@ pub fn speech(blake3_hex: &str, base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::map_upscaler_mode;
+    use super::{FENCE_WAIT_TIMEOUT_MS, fence_reached, map_upscaler_mode, should_report_audio_change};
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn fence_wait_uses_the_titles_wrapping_comparison() {
+        assert!(fence_reached(42, 42));
+        assert!(!fence_reached(41, 42));
+        assert!(fence_reached(1, u64::MAX - 1));
+        assert!(!fence_reached(0x0080_0000_0000_0000, 0));
+    }
+
+    #[test]
+    fn fence_wait_timeout_avoids_1ms_timer_polling_and_stays_bounded() {
+        const {
+            assert!(FENCE_WAIT_TIMEOUT_MS >= 16);
+            assert!(FENCE_WAIT_TIMEOUT_MS <= 100);
+        }
+    }
+
+    #[test]
+    fn audio_output_changes_during_play_are_reported_once_and_shutdown_is_quiet() {
+        let no_output = AtomicBool::new(false);
+        assert!(!should_report_audio_change(&no_output, false, false));
+        assert!(should_report_audio_change(&no_output, true, false));
+        assert!(!should_report_audio_change(&no_output, true, false));
+        assert!(should_report_audio_change(&no_output, false, false));
+        assert!(!should_report_audio_change(&no_output, true, true));
+
+        let already_silent = AtomicBool::new(true);
+        assert!(!should_report_audio_change(&already_silent, false, true));
+    }
 
     #[test]
     fn map_upscaler_mode_handles_series_s_fallback_and_pc_upscaler() {
